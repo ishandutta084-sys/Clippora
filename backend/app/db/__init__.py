@@ -5,6 +5,9 @@ from app.db.database import (
     update_video_metadata,
     update_video_thumbnail,
     get_video_by_id,
+    list_videos,
+    delete_video_by_id,
+    get_storage_db_stats,
 )
 
 __all__ = [
@@ -14,4 +17,7 @@ __all__ = [
     "update_video_metadata",
     "update_video_thumbnail",
     "get_video_by_id",
+    "list_videos",
+    "delete_video_by_id",
+    "get_storage_db_stats",
 ]

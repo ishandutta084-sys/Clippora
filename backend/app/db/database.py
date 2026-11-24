@@ -1,6 +1,6 @@
 import sqlite3
 from contextlib import contextmanager
-from typing import Optional, Dict, Any, Generator
+from typing import Optional, Dict, Any, Generator, List, Tuple
 from app.core.config import settings
 
 
@@ -72,7 +72,7 @@ def init_db() -> None:
             if col_name not in existing_columns:
                 cursor.execute(f"ALTER TABLE videos ADD COLUMN {col_name} {col_type};")
 
-        # 4. Create useful indexes for lookups and filtering
+        # 4. Create useful indexes for lookups, search and filtering
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_videos_created_at ON videos(created_at);"
         )
@@ -84,6 +84,9 @@ def init_db() -> None:
         )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_videos_thumbnail_status ON videos(thumbnail_status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_videos_original_filename ON videos(original_filename);"
         )
 
 
@@ -205,3 +208,87 @@ def get_video_by_id(video_id: str) -> Optional[Dict[str, Any]]:
         cursor.execute("SELECT * FROM videos WHERE id = ?;", (video_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
+
+
+def list_videos(
+    page: int = 1,
+    limit: int = 20,
+    search: Optional[str] = None,
+    status: Optional[str] = None,
+    metadata_status: Optional[str] = None,
+    thumbnail_status: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Retrieve paginated, searched, and filtered video records using parameterized queries.
+    Returns (items, total_count).
+    """
+    conditions = []
+    params: List[Any] = []
+
+    if search:
+        # Escape SQL LIKE wildcards ('%', '_', and '\')
+        escaped_search = (
+            search.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        conditions.append("original_filename LIKE ? ESCAPE '\\'")
+        params.append(f"%{escaped_search}%")
+
+    if status:
+        conditions.append("status = ?")
+        params.append(status)
+
+    if metadata_status:
+        conditions.append("metadata_status = ?")
+        params.append(metadata_status)
+
+    if thumbnail_status:
+        conditions.append("thumbnail_status = ?")
+        params.append(thumbnail_status)
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+    offset = (max(1, page) - 1) * limit
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+
+        # 1. Total matching count
+        count_query = f"SELECT COUNT(*) FROM videos {where_clause};"
+        cursor.execute(count_query, params)
+        total_count = cursor.fetchone()[0]
+
+        # 2. Paginated rows ordered newest-first with secondary deterministic id ordering
+        items_query = f"""
+            SELECT * FROM videos
+            {where_clause}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ? OFFSET ?;
+        """
+        cursor.execute(items_query, params + [limit, offset])
+        items = [dict(row) for row in cursor.fetchall()]
+
+        return items, total_count
+
+
+def delete_video_by_id(video_id: str) -> bool:
+    """Delete video record by ID. Returns True if a record was removed."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM videos WHERE id = ?;", (video_id,))
+        return cursor.rowcount > 0
+
+
+def get_storage_db_stats() -> Dict[str, Any]:
+    """Retrieve aggregate database storage counts and total file size."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT COUNT(*) AS total_count, COALESCE(SUM(file_size), 0) AS total_bytes
+            FROM videos;
+            """
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else {"total_count": 0, "total_bytes": 0}

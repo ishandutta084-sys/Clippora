@@ -1,7 +1,8 @@
+import math
 import uuid
 from pathlib import Path
-from typing import Dict, Any, Optional
-from fastapi import APIRouter, UploadFile, File, HTTPException, status
+from typing import Dict, Any, Optional, List
+from fastapi import APIRouter, UploadFile, File, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from app.core.config import settings
@@ -10,14 +11,34 @@ from app.db.database import (
     update_video_metadata,
     update_video_thumbnail,
     get_video_by_id,
+    list_videos,
+    delete_video_by_id,
+    get_storage_db_stats,
 )
 from app.services.video_metadata import extract_video_metadata
 from app.services.thumbnail_service import generate_video_thumbnail
+from app.services.youtube_service import validate_youtube_url, download_youtube_video
 
 router = APIRouter(prefix="/api/videos", tags=["videos"])
 
 # 64 KB streaming buffer
 CHUNK_SIZE = 64 * 1024
+
+VALID_STATUSES = {"UPLOADED", "PROCESSING", "READY", "FAILED"}
+VALID_METADATA_STATUSES = {"PENDING", "COMPLETED", "FAILED"}
+VALID_THUMBNAIL_STATUSES = {"PENDING", "COMPLETED", "FAILED"}
+
+
+def format_bytes(bytes_count: int) -> str:
+    """Format byte integers into human-readable strings."""
+    if bytes_count < 1024:
+        return f"{bytes_count} B"
+    elif bytes_count < 1024 * 1024:
+        return f"{bytes_count / 1024:.1f} KB"
+    elif bytes_count < 1024 * 1024 * 1024:
+        return f"{bytes_count / (1024 * 1024):.1f} MB"
+    else:
+        return f"{bytes_count / (1024 * 1024 * 1024):.2f} GB"
 
 
 class VideoMetadata(BaseModel):
@@ -49,6 +70,29 @@ class VideoUploadResponse(BaseModel):
     thumbnail_error: Optional[str] = None
 
 
+class YouTubeIngestRequest(BaseModel):
+    url: str
+    confirm_rights: bool = False
+
+
+class YouTubeIngestResponse(BaseModel):
+    status: str
+    video_id: str
+    original_title: str
+    original_filename: str
+    downloaded_filename: str
+    file_size: int
+    duration: Optional[float] = None
+    mime_type: str
+    processing_status: str
+    metadata_status: str
+    metadata: Optional[VideoMetadata] = None
+    metadata_error: Optional[str] = None
+    thumbnail_status: str
+    thumbnail_url: Optional[str] = None
+    thumbnail_error: Optional[str] = None
+
+
 class VideoDetailsResponse(BaseModel):
     video_id: str
     original_filename: str
@@ -64,15 +108,62 @@ class VideoDetailsResponse(BaseModel):
     thumbnail_error: Optional[str] = None
 
 
+class VideoListItem(BaseModel):
+    video_id: str
+    original_filename: str
+    file_size: int
+    mime_type: str
+    upload_status: str
+    created_at: str
+    duration_seconds: Optional[float] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    frame_rate: Optional[float] = None
+    video_codec: Optional[str] = None
+    audio_codec: Optional[str] = None
+    metadata_status: str
+    thumbnail_status: str
+    thumbnail_url: Optional[str] = None
+
+
+class VideoListResponse(BaseModel):
+    items: List[VideoListItem]
+    total_count: int
+    page: int
+    limit: int
+    total_pages: int
+
+
+class StorageSummaryResponse(BaseModel):
+    total_videos_db: int
+    total_video_files: int
+    total_thumbnail_files: int
+    total_video_bytes: int
+    total_thumbnail_bytes: int
+    total_storage_bytes: int
+    human_readable_total: str
+    human_readable_video: str
+    human_readable_thumbnail: str
+
+
+class VideoDeleteResponse(BaseModel):
+    status: str
+    message: str
+    video_id: str
+    deleted_video_file: bool
+    deleted_thumbnail_file: bool
+
+
 def is_valid_mp4_signature(header: bytes) -> bool:
-    """
-    Validate ISO Base Media File Format (ISOBMFF) MP4 container header.
-    MP4 files begin with a 4-byte box length followed by the 'ftyp' box type identifier at byte offset 4..8.
-    """
+    """Validate ISO Base Media File Format (ISOBMFF) MP4 container header."""
     if len(header) < 12:
         return False
     return header[4:8] == b"ftyp"
 
+
+# =========================================================================
+# 1. UPLOAD ENDPOINT
+# =========================================================================
 
 @router.post(
     "/upload",
@@ -82,14 +173,12 @@ def is_valid_mp4_signature(header: bytes) -> bool:
     description="Accepts an MP4 video, validates format & container signature, streams to local storage, extracts technical metadata, and generates a thumbnail.",
 )
 async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
-    # 1. Validate original filename presence
     if not file.filename:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No filename provided in upload payload.",
         )
 
-    # 2. Validate file extension (MVP supports .mp4 only)
     ext = Path(file.filename).suffix.lower()
     if ext not in settings.allowed_extensions:
         raise HTTPException(
@@ -97,7 +186,6 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
             detail=f"Unsupported file extension '{ext}'. Only MP4 videos (.mp4) are allowed.",
         )
 
-    # 3. Validate content type (header validation)
     content_type = file.content_type or ""
     allowed_mimes = ["video/mp4", "application/mp4"]
     if content_type.lower() not in allowed_mimes:
@@ -106,7 +194,6 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
             detail=f"Invalid MIME type '{content_type}'. Must be 'video/mp4'.",
         )
 
-    # 4. Generate unique identifiers and safe storage filename
     video_id = str(uuid.uuid4())
     stored_filename = f"{video_id}.mp4"
     target_path = settings.videos_dir / stored_filename
@@ -115,10 +202,8 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
     first_chunk = True
 
     try:
-        # Stream file in chunks directly to disk
         with open(target_path, "wb") as out_file:
             while chunk := await file.read(CHUNK_SIZE):
-                # 5. Check first chunk for empty file and MP4 container signature
                 if first_chunk:
                     if len(chunk) == 0:
                         raise HTTPException(
@@ -136,7 +221,6 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
 
                 total_bytes += len(chunk)
 
-                # 6. Enforce maximum upload size limit during streaming
                 if total_bytes > settings.max_upload_size_bytes:
                     status_code = getattr(
                         status, "HTTP_413_CONTENT_TOO_LARGE", status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
@@ -151,7 +235,6 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
 
                 out_file.write(chunk)
 
-        # Handle case where file was 0 bytes
         if total_bytes == 0:
             target_path.unlink(missing_ok=True)
             raise HTTPException(
@@ -160,18 +243,16 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
             )
 
     except HTTPException:
-        # Clean up partial or invalid file
         target_path.unlink(missing_ok=True)
         raise
     except Exception as e:
-        # Clean up on any unexpected write/IO error
         target_path.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An error occurred while saving the video file: {str(e)}",
         )
 
-    # 7. Record initial upload metadata in SQLite database
+    # Insert baseline record
     try:
         insert_video(
             video_id=video_id,
@@ -184,14 +265,13 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
             thumbnail_status="PENDING",
         )
     except Exception as e:
-        # If database insertion fails, remove stored file to avoid orphan files
         target_path.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to record video metadata in database: {str(e)}",
         )
 
-    # 8. Trigger metadata extraction via FFprobe
+    # Extract metadata
     metadata_status_val = "PENDING"
     extracted_metadata = None
     metadata_error = None
@@ -217,7 +297,6 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
                 error=metadata_error,
             )
     except Exception as e:
-        # Do not delete uploaded file if extraction fails
         metadata_status_val = "FAILED"
         metadata_error = f"Metadata extraction failed: {str(e)}"
         update_video_metadata(
@@ -226,7 +305,7 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
             error=metadata_error,
         )
 
-    # 9. Trigger thumbnail generation via FFmpeg
+    # Generate thumbnail
     thumbnail_status_val = "PENDING"
     thumbnail_url_val = None
     thumbnail_error_val = None
@@ -258,7 +337,6 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
                 error=thumbnail_error_val,
             )
     except Exception as e:
-        # Failure in thumbnail generation must not delete the video or fail the upload
         thumbnail_status_val = "FAILED"
         thumbnail_error_val = f"Thumbnail generation error: {str(e)}"
         update_video_thumbnail(
@@ -267,7 +345,6 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
             error=thumbnail_error_val,
         )
 
-    # 10. Return structured response (never expose absolute local storage paths)
     return {
         "status": "SUCCESS",
         "video_id": video_id,
@@ -284,6 +361,323 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
     }
 
 
+# =========================================================================
+# 1b. YOUTUBE INGESTION ENDPOINT
+# =========================================================================
+
+@router.post(
+    "/youtube",
+    response_model=YouTubeIngestResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Ingest a YouTube video by URL",
+    description="Validates a YouTube URL, confirms caller rights, downloads the video as MP4, records it in the database, extracts metadata, and generates a thumbnail.",
+)
+async def ingest_youtube_video(payload: YouTubeIngestRequest) -> Dict[str, Any]:
+    if not payload.confirm_rights:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You must confirm that you have the necessary rights or permission to process this video content.",
+        )
+
+    try:
+        canonical_url, _ = validate_youtube_url(payload.url)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    video_id = str(uuid.uuid4())
+    stored_filename = f"{video_id}.mp4"
+    target_path = settings.videos_dir / stored_filename
+
+    try:
+        download_info = download_youtube_video(
+            canonical_url=canonical_url,
+            output_path=target_path,
+            max_duration=settings.youtube_max_duration_seconds,
+            max_size_bytes=settings.youtube_max_size_bytes,
+            timeout=settings.youtube_download_timeout_seconds,
+            retries=settings.youtube_retry_count,
+        )
+    except ValueError as e:
+        target_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except Exception as e:
+        target_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to download YouTube video: {str(e)}",
+        )
+
+    original_title = download_info.get("raw_title") or download_info.get("title") or "YouTube Video"
+    original_filename = f"{download_info.get('title', 'youtube_video')}.mp4"
+    total_bytes = download_info["file_size"]
+    content_type = "video/mp4"
+
+    # Insert baseline database record
+    try:
+        insert_video(
+            video_id=video_id,
+            original_filename=original_filename,
+            stored_filename=stored_filename,
+            file_size=total_bytes,
+            mime_type=content_type,
+            status="UPLOADED",
+            metadata_status="PENDING",
+            thumbnail_status="PENDING",
+        )
+    except Exception as e:
+        target_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record video in database: {str(e)}",
+        )
+
+    # Extract metadata
+    metadata_status_val = "PENDING"
+    extracted_metadata = None
+    metadata_error = None
+
+    try:
+        success, meta_dict, err_msg = extract_video_metadata(
+            target_path, timeout=settings.ffprobe_timeout_seconds
+        )
+        if success and meta_dict:
+            metadata_status_val = "COMPLETED"
+            extracted_metadata = meta_dict
+            update_video_metadata(
+                video_id=video_id,
+                metadata_status=metadata_status_val,
+                metadata=meta_dict,
+            )
+        else:
+            metadata_status_val = "FAILED"
+            metadata_error = err_msg or "Unknown error during metadata extraction."
+            update_video_metadata(
+                video_id=video_id,
+                metadata_status=metadata_status_val,
+                error=metadata_error,
+            )
+    except Exception as e:
+        metadata_status_val = "FAILED"
+        metadata_error = f"Metadata extraction failed: {str(e)}"
+        update_video_metadata(
+            video_id=video_id,
+            metadata_status=metadata_status_val,
+            error=metadata_error,
+        )
+
+    # Generate thumbnail
+    thumbnail_status_val = "PENDING"
+    thumbnail_url_val = None
+    thumbnail_error_val = None
+    thumbnail_filename = f"{video_id}.jpg"
+    dest_thumbnail_path = settings.thumbnails_dir / thumbnail_filename
+
+    try:
+        duration = extracted_metadata.get("duration_seconds") if extracted_metadata else download_info.get("duration")
+        thumb_ok, thumb_err = generate_video_thumbnail(
+            video_path=target_path,
+            duration=duration,
+            dest_path=dest_thumbnail_path,
+            timeout=settings.ffmpeg_timeout_seconds,
+        )
+        if thumb_ok:
+            thumbnail_status_val = "COMPLETED"
+            thumbnail_url_val = f"/api/videos/{video_id}/thumbnail"
+            update_video_thumbnail(
+                video_id=video_id,
+                thumbnail_status=thumbnail_status_val,
+                thumbnail_filename=thumbnail_filename,
+            )
+        else:
+            thumbnail_status_val = "FAILED"
+            thumbnail_error_val = thumb_err or "Thumbnail extraction failed."
+            update_video_thumbnail(
+                video_id=video_id,
+                thumbnail_status=thumbnail_status_val,
+                error=thumbnail_error_val,
+            )
+    except Exception as e:
+        thumbnail_status_val = "FAILED"
+        thumbnail_error_val = f"Thumbnail generation error: {str(e)}"
+        update_video_thumbnail(
+            video_id=video_id,
+            thumbnail_status=thumbnail_status_val,
+            error=thumbnail_error_val,
+        )
+
+    resolved_duration = None
+    if extracted_metadata and extracted_metadata.get("duration_seconds") is not None:
+        resolved_duration = extracted_metadata.get("duration_seconds")
+    elif download_info.get("duration") is not None:
+        resolved_duration = float(download_info.get("duration"))
+
+    return {
+        "status": "SUCCESS",
+        "video_id": video_id,
+        "original_title": original_title,
+        "original_filename": original_filename,
+        "downloaded_filename": stored_filename,
+        "file_size": total_bytes,
+        "duration": resolved_duration,
+        "mime_type": content_type,
+        "processing_status": "UPLOADED",
+        "metadata_status": metadata_status_val,
+        "metadata": extracted_metadata,
+        "metadata_error": metadata_error,
+        "thumbnail_status": thumbnail_status_val,
+        "thumbnail_url": thumbnail_url_val,
+        "thumbnail_error": thumbnail_error_val,
+    }
+
+
+# =========================================================================
+# 2. STORAGE SUMMARY ENDPOINT (Registered before /{video_id} to prevent path shadowing)
+# =========================================================================
+
+@router.get(
+    "/storage/summary",
+    response_model=StorageSummaryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get storage usage summary",
+    description="Returns aggregate file counts, disk byte usage, and human-readable capacity metrics.",
+)
+def get_storage_summary() -> Dict[str, Any]:
+    db_stats = get_storage_db_stats()
+    total_videos_db = db_stats.get("total_count", 0)
+
+    video_files_count = 0
+    video_files_bytes = 0
+    if settings.videos_dir.exists():
+        for f in settings.videos_dir.iterdir():
+            if f.is_file():
+                video_files_count += 1
+                video_files_bytes += f.stat().st_size
+
+    thumb_files_count = 0
+    thumb_files_bytes = 0
+    if settings.thumbnails_dir.exists():
+        for f in settings.thumbnails_dir.iterdir():
+            if f.is_file():
+                thumb_files_count += 1
+                thumb_files_bytes += f.stat().st_size
+
+    total_storage = video_files_bytes + thumb_files_bytes
+
+    return {
+        "total_videos_db": total_videos_db,
+        "total_video_files": video_files_count,
+        "total_thumbnail_files": thumb_files_count,
+        "total_video_bytes": video_files_bytes,
+        "total_thumbnail_bytes": thumb_files_bytes,
+        "total_storage_bytes": total_storage,
+        "human_readable_total": format_bytes(total_storage),
+        "human_readable_video": format_bytes(video_files_bytes),
+        "human_readable_thumbnail": format_bytes(thumb_files_bytes),
+    }
+
+
+# =========================================================================
+# 3. VIDEO LISTING & SEARCH ENDPOINT
+# =========================================================================
+
+@router.get(
+    "",
+    response_model=VideoListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List, search, and filter video library",
+    description="Retrieve paginated video records with optional search and status filtering.",
+)
+def get_video_library(
+    page: int = Query(1, ge=1, description="Page number, 1-indexed"),
+    limit: int = Query(20, ge=1, le=100, description="Items per page (max 100)"),
+    search: Optional[str] = Query(None, description="Search term for original filename"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter by upload status"),
+    metadata_status: Optional[str] = Query(None, description="Filter by metadata status"),
+    thumbnail_status: Optional[str] = Query(None, description="Filter by thumbnail status"),
+) -> Dict[str, Any]:
+    # Defensive normalization for direct Python invocations
+    if not isinstance(search, str):
+        search = None
+    if not isinstance(status_filter, str):
+        status_filter = None
+    if not isinstance(metadata_status, str):
+        metadata_status = None
+    if not isinstance(thumbnail_status, str):
+        thumbnail_status = None
+
+    # Validate filter values against schema constraints
+    if status_filter and status_filter.upper() not in VALID_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid status filter '{status_filter}'. Allowed: {sorted(VALID_STATUSES)}",
+        )
+    if metadata_status and metadata_status.upper() not in VALID_METADATA_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid metadata_status filter '{metadata_status}'. Allowed: {sorted(VALID_METADATA_STATUSES)}",
+        )
+    if thumbnail_status and thumbnail_status.upper() not in VALID_THUMBNAIL_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid thumbnail_status filter '{thumbnail_status}'. Allowed: {sorted(VALID_THUMBNAIL_STATUSES)}",
+        )
+
+    rows, total_count = list_videos(
+        page=page,
+        limit=limit,
+        search=search.strip() if search else None,
+        status=status_filter.upper() if status_filter else None,
+        metadata_status=metadata_status.upper() if metadata_status else None,
+        thumbnail_status=thumbnail_status.upper() if thumbnail_status else None,
+    )
+
+    items = []
+    for r in rows:
+        v_id = r["id"]
+        t_status = r["thumbnail_status"] or "PENDING"
+        t_url = f"/api/videos/{v_id}/thumbnail" if t_status == "COMPLETED" else None
+
+        items.append(
+            VideoListItem(
+                video_id=v_id,
+                original_filename=r["original_filename"],
+                file_size=r["file_size"],
+                mime_type=r["mime_type"],
+                upload_status=r["status"],
+                created_at=str(r["created_at"]),
+                duration_seconds=r["duration_seconds"],
+                width=r["width"],
+                height=r["height"],
+                frame_rate=r["frame_rate"],
+                video_codec=r["video_codec"],
+                audio_codec=r["audio_codec"],
+                metadata_status=r["metadata_status"] or "PENDING",
+                thumbnail_status=t_status,
+                thumbnail_url=t_url,
+            )
+        )
+
+    total_pages = math.ceil(total_count / limit) if total_count > 0 else 0
+
+    return {
+        "items": items,
+        "total_count": total_count,
+        "page": page,
+        "limit": limit,
+        "total_pages": total_pages,
+    }
+
+
+# =========================================================================
+# 4. VIDEO DETAILS ENDPOINT
+# =========================================================================
+
 @router.get(
     "/{video_id}",
     response_model=VideoDetailsResponse,
@@ -299,7 +693,6 @@ def get_video_details(video_id: str) -> Dict[str, Any]:
             detail=f"Video with ID '{video_id}' not found.",
         )
 
-    # Reconstruct metadata object if metadata extraction was completed
     metadata = None
     if video["metadata_status"] == "COMPLETED":
         metadata = {
@@ -339,6 +732,10 @@ def get_video_details(video_id: str) -> Dict[str, Any]:
     }
 
 
+# =========================================================================
+# 5. THUMBNAIL RETRIEVAL ENDPOINT
+# =========================================================================
+
 @router.get(
     "/{video_id}/thumbnail",
     response_class=FileResponse,
@@ -360,7 +757,6 @@ def get_video_thumbnail(video_id: str):
             detail="Thumbnail has not been generated for this video.",
         )
 
-    # Prevent directory traversal by strictly using the basename
     safe_filename = Path(video["thumbnail_filename"]).name
     thumbnail_path = settings.thumbnails_dir / safe_filename
 
@@ -375,3 +771,67 @@ def get_video_thumbnail(video_id: str):
         media_type="image/jpeg",
         filename=f"{video_id}.jpg",
     )
+
+
+# =========================================================================
+# 6. DELETE VIDEO ENDPOINT
+# =========================================================================
+
+@router.delete(
+    "/{video_id}",
+    response_model=VideoDeleteResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Delete video and associated storage assets",
+    description="Safely removes video file, thumbnail image, and database record.",
+)
+def delete_video(video_id: str) -> Dict[str, Any]:
+    video = get_video_by_id(video_id)
+    if not video:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video with ID '{video_id}' not found.",
+        )
+
+    deleted_video_file = False
+    deleted_thumbnail_file = False
+
+    # 1. Resolve and remove stored video file safely
+    stored_name = Path(video["stored_filename"]).name
+    video_path = (settings.videos_dir / stored_name).resolve()
+    
+    # Path traversal safety check
+    if not video_path.is_relative_to(settings.videos_dir.resolve()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Path traversal detected in stored video filename.",
+        )
+
+    if video_path.exists() and video_path.is_file():
+        video_path.unlink(missing_ok=True)
+        deleted_video_file = True
+
+    # 2. Resolve and remove stored thumbnail file safely
+    if video["thumbnail_filename"]:
+        thumb_name = Path(video["thumbnail_filename"]).name
+        thumb_path = (settings.thumbnails_dir / thumb_name).resolve()
+        
+        if thumb_path.is_relative_to(settings.thumbnails_dir.resolve()):
+            if thumb_path.exists() and thumb_path.is_file():
+                thumb_path.unlink(missing_ok=True)
+                deleted_thumbnail_file = True
+
+    # 3. Remove SQLite database record
+    db_deleted = delete_video_by_id(video_id)
+    if not db_deleted:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to remove video record from database.",
+        )
+
+    return {
+        "status": "SUCCESS",
+        "message": f"Video '{video_id}' and associated assets successfully deleted.",
+        "video_id": video_id,
+        "deleted_video_file": deleted_video_file,
+        "deleted_thumbnail_file": deleted_thumbnail_file,
+    }

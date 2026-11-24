@@ -40,6 +40,28 @@ class Settings(BaseSettings):
         description="Timeout in seconds for FFmpeg thumbnail generation",
     )
 
+    # YouTube Ingestion Configuration
+    youtube_max_duration_seconds: int = Field(
+        default=7200,
+        validation_alias="YOUTUBE_MAX_DURATION_SECONDS",
+        description="Maximum allowed duration in seconds for YouTube ingestion (default 2 hours / 7200s)",
+    )
+    youtube_max_size_mb: int = Field(
+        default=2048,
+        validation_alias="YOUTUBE_MAX_SIZE_MB",
+        description="Maximum allowed estimated size in MB for YouTube downloads",
+    )
+    youtube_download_timeout_seconds: int = Field(
+        default=120,
+        validation_alias="YOUTUBE_DOWNLOAD_TIMEOUT_SECONDS",
+        description="Timeout in seconds for YouTube socket operations",
+    )
+    youtube_retry_count: int = Field(
+        default=2,
+        validation_alias="YOUTUBE_RETRY_COUNT",
+        description="Number of retries for YouTube download requests",
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -88,6 +110,10 @@ class Settings(BaseSettings):
     @property
     def max_upload_size_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
+
+    @property
+    def youtube_max_size_bytes(self) -> int:
+        return self.youtube_max_size_mb * 1024 * 1024
 
     def init_storage(self) -> None:
         """Create storage directories if they do not exist."""
