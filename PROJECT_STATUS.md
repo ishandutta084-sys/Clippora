@@ -44,11 +44,13 @@
 
 > **Note:** The UI elements for uploading, video timeline scrubbing, and clip previewing are currently illustrative frontend mockups. Real processing pipelines will be connected in subsequent phases.
 
-### Phase 2: Video Ingestion & Local Storage
-- [ ] Multipart video file upload API (`POST /api/videos/upload`) with file validation (size <= 500MB, formats: `.mp4`, `.mov`, `.mkv`, `.webm`).
-- [ ] Unique video ID generation and secure local storage management.
-- [ ] FFmpeg metadata extraction (duration, dimensions, framerate, video/audio codecs).
-- [ ] SQLite database setup with SQLAlchemy / SQLModel to track video records and processing states.
+### Phase 2: Video Ingestion & Local Storage (In Progress)
+- [x] **Multipart Video Upload API (`POST /api/videos/upload`)**: Enforces .mp4 container signature (`ftyp` box), extension check, MIME type check, empty file check, and 2048 MB streaming size limit.
+- [x] **UUID-based File Storage**: Stores uploads under `<uuid>.mp4` in `backend/storage/videos/` without exposing filesystem paths.
+- [x] **SQLite Database Layer**: Thread-safe transactional storage (`backend/storage/clippora.db`) with automatic schema migration, tracking metadata, status, and timestamps.
+- [x] **FFprobe Metadata Extraction Service**: Safely extracts `duration_seconds`, `width`, `height`, `frame_rate`, `video_codec`, `pixel_format`, `bitrate`, `audio_codec`, `audio_sample_rate`, `audio_channels`, and `format_name` with timeout protection and non-destructive failure handling.
+- [x] **Video Details Endpoint (`GET /api/videos/{video_id}`)**: Returns upload status, metadata extraction status, and technical video properties (or 404 for unknown IDs).
+- [x] **Automatic Video Thumbnail Generation (`GET /api/videos/{video_id}/thumbnail`)**: Generates representative JPEG frames via FFmpeg (`scale=w=640:h=360:force_original_aspect_ratio=decrease`) sampled at 25% duration, stored under `<video_id>.jpg` in `backend/storage/thumbnails/` without distorting aspect ratios.
 - [ ] YouTube URL ingestion integration (subject to platform permissions and available tooling).
 
 ### Phase 3: AI Transcription & Moment Detection

@@ -166,7 +166,7 @@ def run_tests():
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from app.core.config import settings
     from app.api.routes.videos import upload_video
-    from fastapi import UploadFile, HTTPException
+    from fastapi import UploadFile, HTTPException, status
 
     # Temporarily set max_upload_size_mb to a tiny value (e.g. 500 bytes limit)
     original_size = settings.max_upload_size_mb

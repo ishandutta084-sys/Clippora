@@ -1,0 +1,163 @@
+{
+  "ffmpeg_version": "ffmpeg version 9.0.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "ffprobe_version": "ffprobe version 9.0.1-full_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers",
+  "all_passed": true,
+  "results": [
+    {
+      "test": "FFmpeg binary reachable in PATH",
+      "expected": true,
+      "actual": "C:\\Users\\User\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.1-full_build\\bin\\ffmpeg.EXE",
+      "passed": true
+    },
+    {
+      "test": "FFprobe binary reachable in PATH",
+      "expected": true,
+      "actual": "C:\\Users\\User\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.1-full_build\\bin\\ffprobe.EXE",
+      "passed": true
+    },
+    {
+      "test": "Service handles missing FFprobe cleanly",
+      "expected": true,
+      "actual": "FFprobe executable not found. Ensure FFmpeg is installed and added to PATH.",
+      "passed": true
+    },
+    {
+      "test": "Upload real playable MP4 (HTTP 201)",
+      "expected": 201,
+      "actual": 201,
+      "passed": true
+    },
+    {
+      "test": "Stored under UUID in backend/storage/videos",
+      "expected": true,
+      "actual": "a7d58b93-a3a3-4284-b248-50c87f67a853.mp4",
+      "passed": true
+    },
+    {
+      "test": "Metadata status COMPLETED",
+      "expected": "COMPLETED",
+      "actual": "COMPLETED",
+      "passed": true
+    },
+    {
+      "test": "Extracted video/audio dimensions and codecs accurately",
+      "expected": true,
+      "actual": {
+        "duration_seconds": 1.0,
+        "width": 320,
+        "height": 240,
+        "frame_rate": 30.0,
+        "video_codec": "h264",
+        "pixel_format": "yuv420p",
+        "bitrate": 57704,
+        "audio_codec": "aac",
+        "audio_sample_rate": 44100,
+        "audio_channels": 1,
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2"
+      },
+      "passed": true
+    },
+    {
+      "test": "All 13 metadata columns exist in SQLite schema",
+      "expected": true,
+      "actual": [
+        "id",
+        "original_filename",
+        "stored_filename",
+        "file_size",
+        "mime_type",
+        "status",
+        "created_at",
+        "duration_seconds",
+        "width",
+        "height",
+        "frame_rate",
+        "video_codec",
+        "pixel_format",
+        "bitrate",
+        "audio_codec",
+        "audio_sample_rate",
+        "audio_channels",
+        "format_name",
+        "metadata_status",
+        "metadata_error",
+        "thumbnail_filename",
+        "thumbnail_status",
+        "thumbnail_error"
+      ],
+      "passed": true
+    },
+    {
+      "test": "Metadata persisted correctly in videos table",
+      "expected": true,
+      "actual": {
+        "id": "a7d58b93-a3a3-4284-b248-50c87f67a853",
+        "original_filename": "audit_real_video.mp4",
+        "stored_filename": "a7d58b93-a3a3-4284-b248-50c87f67a853.mp4",
+        "file_size": 18734,
+        "mime_type": "video/mp4",
+        "status": "UPLOADED",
+        "created_at": "2026-11-24 12:47:52",
+        "duration_seconds": 1.0,
+        "width": 320,
+        "height": 240,
+        "frame_rate": 30.0,
+        "video_codec": "h264",
+        "pixel_format": "yuv420p",
+        "bitrate": 57704,
+        "audio_codec": "aac",
+        "audio_sample_rate": 44100,
+        "audio_channels": 1,
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        "metadata_status": "COMPLETED",
+        "metadata_error": null,
+        "thumbnail_filename": "a7d58b93-a3a3-4284-b248-50c87f67a853.jpg",
+        "thumbnail_status": "COMPLETED",
+        "thumbnail_error": null
+      },
+      "passed": true
+    },
+    {
+      "test": "Historical database records preserved intact",
+      "expected": true,
+      "actual": "33 records exist",
+      "passed": true
+    },
+    {
+      "test": "GET /api/videos/{video_id} returns metadata",
+      "expected": 200,
+      "actual": 200,
+      "passed": true
+    },
+    {
+      "test": "No local filesystem paths leaked in response",
+      "expected": false,
+      "actual": false,
+      "passed": true
+    },
+    {
+      "test": "GET /api/videos/non-existent returns 404",
+      "expected": 404,
+      "actual": 404,
+      "passed": true
+    },
+    {
+      "test": "MP4 without audio: handled gracefully with null audio fields",
+      "expected": true,
+      "actual": "COMPLETED",
+      "passed": true
+    },
+    {
+      "test": "Corrupt MP4: upload preserved, metadata marked FAILED, file NOT deleted",
+      "expected": true,
+      "actual": "FFprobe inspection failed: FFprobe returned a non-zero exit code.",
+      "passed": true
+    },
+    {
+      "test": "FFprobe timeout handled gracefully without crash",
+      "expected": true,
+      "actual": "FFprobe metadata extraction timed out after 1e-06 seconds.",
+      "passed": true
+    }
+  ]
+}

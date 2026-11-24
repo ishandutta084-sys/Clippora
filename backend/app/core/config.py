@@ -28,6 +28,18 @@ class Settings(BaseSettings):
         description="List of supported video file extensions (MP4 only for MVP)",
     )
 
+    # Subprocess timeouts
+    ffprobe_timeout_seconds: float = Field(
+        default=30.0,
+        validation_alias="FFPROBE_TIMEOUT_SECONDS",
+        description="Timeout in seconds for FFprobe metadata extraction",
+    )
+    ffmpeg_timeout_seconds: float = Field(
+        default=30.0,
+        validation_alias="FFMPEG_TIMEOUT_SECONDS",
+        description="Timeout in seconds for FFmpeg thumbnail generation",
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -39,6 +51,10 @@ class Settings(BaseSettings):
     @property
     def videos_dir(self) -> Path:
         return self.storage_dir / "videos"
+
+    @property
+    def thumbnails_dir(self) -> Path:
+        return self.storage_dir / "thumbnails"
 
     @property
     def uploads_dir(self) -> Path:
@@ -78,6 +94,7 @@ class Settings(BaseSettings):
         for directory in [
             self.storage_dir,
             self.videos_dir,
+            self.thumbnails_dir,
             self.uploads_dir,
             self.temp_dir,
             self.exports_dir,
