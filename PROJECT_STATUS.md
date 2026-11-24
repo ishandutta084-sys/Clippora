@@ -1,0 +1,63 @@
+# Clippora — Project Status
+
+**Current Stage:** Phase 1 Complete (Foundation, Architecture & Public Landing Page)  
+**Parent Entity:** Kairos Studio  
+**Last Verified:** 2026-11-24
+
+---
+
+## 1. Completed
+
+### Frontend & Landing Page (Tape & Timeline Theme)
+- [x] **Theme & Design System**: High-contrast editorial visual identity implemented using `#FFFFFF` (primary bg), `#0A0A0A` (primary text/blocks), `#FF2E63` (hot pink accent), `#FFE600` (electric yellow highlight), and `#F5F5F5` (secondary surface). Tactile 2px black borders and hard offset box-shadows (`shadow-[4px_4px_0px_0px_#0A0A0A]`). Zero leftover purple or violet tokens.
+- [x] **Navbar (`#top`)**: Responsive sticky navigation with Clippora wordmark, beta badge, smooth anchor links (`#product`, `#features`, `#how-it-works`, `#faq`), and accessible mobile hamburger drawer.
+- [x] **Hero Section (`#product`)**: High-impact editorial headline with tape badges, primary/secondary action buttons, and a studio NLE mockup with source monitor, timeline tracks, and virality tags.
+- [x] **Video Showcase**: Multi-clip demonstration featuring a 16:9 master video preview, multi-segment scrubber, and 3 vertical 9:16 short previews with virality scores.
+- [x] **Features Section (`#features`)**: 6-card feature grid with custom CSS-only editing workspace visuals (AI Moment Detection, Accurate AI Subtitles, Smart Vertical Cropping, Batch Clip Generation, AI Hooks & Captions, Preview & Export).
+- [x] **How It Works (`#how-it-works`)**: 3-step workflow (Upload Your Video, Discover the Best Moments, Your Shorts Are Ready) with a desktop connecting rail, direction indicators, and CSS illustrations.
+- [x] **FAQ Section (`#faq`)**: 8-item interactive accordion with smooth CSS-grid transitions, step numbers, category badges, and accessible keyboard navigation (collapsed by default).
+- [x] **Footer**: 4-column creative software footer with brand description, product anchor navigation, company info, and prominent **Kairos Studio** startup attribution (`BUILT WITH PURPOSE BY KAIROS STUDIO`).
+- [x] **Responsive Layout**: Verified 100% responsive across desktop, tablet, and mobile with global horizontal overflow protection (`overflow-x: hidden`).
+- [x] **Frontend Quality & Types**: `npm run build` and `npx tsc -b --force` exit with code 0 (zero TypeScript errors or compilation warnings).
+
+### Backend Architecture
+- [x] **FastAPI Application**: Lifespan-managed startup initializing storage directories.
+- [x] **Health Check Route**: `GET /health` verified responding with `{"status": "healthy", "application": "Clippora", "version": "0.1.0"}`.
+- [x] **Root Route**: `GET /` responding with application welcome metadata.
+- [x] **Configuration**: Pydantic Settings managing `APP_NAME`, `APP_VERSION`, `STORAGE_DIR`, `MAX_UPLOAD_SIZE_MB`, and `ALLOWED_EXTENSIONS`.
+- [x] **Storage Scaffolding**: Managed directory structure established at `backend/storage/` (`uploads`, `temp`, `exports`).
+- [x] **Virtual Environment**: Python 3.12 virtual environment operational in `backend/.venv/` with pinned dependencies in `backend/requirements.txt`.
+
+### Repository & Security
+- [x] **Git Cleanliness**: `.gitignore` accurately excludes `.venv/`, `.env`, `node_modules/`, `dist/`, `storage/`, and `__pycache__/`.
+- [x] **No Secrets Committed**: Working tree is clean with zero sensitive files tracked.
+
+---
+
+## 2. Needs Fixing
+
+*None identified during QA audit.* All Phase 1 deliverables have verified implementations.
+
+---
+
+## 3. Not Yet Implemented (Planned for Phase 2 and Beyond)
+
+> **Note:** The UI elements for uploading, video timeline scrubbing, and clip previewing are currently illustrative frontend mockups. Real processing pipelines will be connected in subsequent phases.
+
+### Phase 2: Video Ingestion & Local Storage
+- [ ] Multipart video file upload API (`POST /api/videos/upload`) with file validation (size <= 500MB, formats: `.mp4`, `.mov`, `.mkv`, `.webm`).
+- [ ] Unique video ID generation and secure local storage management.
+- [ ] FFmpeg metadata extraction (duration, dimensions, framerate, video/audio codecs).
+- [ ] SQLite database setup with SQLAlchemy / SQLModel to track video records and processing states.
+- [ ] YouTube URL ingestion integration (subject to platform permissions and available tooling).
+
+### Phase 3: AI Transcription & Moment Detection
+- [ ] Faster-Whisper local speech-to-text pipeline with timestamped transcription.
+- [ ] LLM-assisted moment scoring and hook detection using Ollama.
+
+### Phase 4: Video Processing & Subtitle Generation
+- [ ] FFmpeg 9:16 smart vertical cropping and speaker reframing.
+- [ ] Synchronized subtitle burning with dynamic styling presets.
+
+### Phase 5: Export & Publishing
+- [ ] Batch rendering queue and zip export package download.

@@ -18,14 +18,14 @@ class Settings(BaseSettings):
         description="Base directory for managed local media storage",
     )
     max_upload_size_mb: int = Field(
-        default=500,
+        default=2048,
         validation_alias="MAX_UPLOAD_SIZE_MB",
         description="Maximum allowed video upload size in megabytes",
     )
     allowed_extensions: list[str] = Field(
-        default=[".mp4", ".mov", ".mkv", ".webm"],
+        default=[".mp4"],
         validation_alias="ALLOWED_EXTENSIONS",
-        description="List of supported video file extensions",
+        description="List of supported video file extensions (MP4 only for MVP)",
     )
 
     model_config = SettingsConfigDict(
@@ -37,6 +37,10 @@ class Settings(BaseSettings):
 
     # Managed storage subdirectory paths
     @property
+    def videos_dir(self) -> Path:
+        return self.storage_dir / "videos"
+
+    @property
     def uploads_dir(self) -> Path:
         return self.storage_dir / "uploads"
 
@@ -47,6 +51,10 @@ class Settings(BaseSettings):
     @property
     def exports_dir(self) -> Path:
         return self.storage_dir / "exports"
+
+    @property
+    def db_path(self) -> Path:
+        return self.storage_dir / "clippora.db"
 
     # Direct uppercase property aliases
     @property
@@ -61,10 +69,15 @@ class Settings(BaseSettings):
     def ALLOWED_EXTENSIONS(self) -> list[str]:
         return self.allowed_extensions
 
+    @property
+    def max_upload_size_bytes(self) -> int:
+        return self.max_upload_size_mb * 1024 * 1024
+
     def init_storage(self) -> None:
         """Create storage directories if they do not exist."""
         for directory in [
             self.storage_dir,
+            self.videos_dir,
             self.uploads_dir,
             self.temp_dir,
             self.exports_dir,
