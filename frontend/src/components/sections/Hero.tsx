@@ -16,7 +16,7 @@ import { Container } from '../ui/Container'
 
 export const Hero = () => {
   return (
-    <section className="relative pt-12 pb-20 md:pt-20 md:pb-32 bg-white overflow-hidden">
+    <section id="product" className="relative pt-12 pb-20 md:pt-20 md:pb-32 bg-white overflow-hidden">
       {/* Decorative Editorial Background Grid Lines */}
       <div
         aria-hidden="true"

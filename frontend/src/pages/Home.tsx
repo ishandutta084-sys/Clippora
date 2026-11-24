@@ -4,26 +4,33 @@ import { VideoShowcase } from '../components/sections/VideoShowcase'
 import { Features } from '../components/sections/Features'
 import { HowItWorks } from '../components/sections/HowItWorks'
 import { FAQ } from '../components/sections/FAQ'
-import { FinalCTA } from '../components/sections/FinalCTA'
 import { Footer } from '../components/layout/Footer'
 
 export const Home = () => {
   return (
     <div id="top" className="min-h-screen flex flex-col bg-white text-[#0A0A0A] selection:bg-[#FFE600] selection:text-[#0A0A0A]">
-      {/* Floating Header Navigation */}
+      {/* 1. Navbar */}
       <Navbar />
 
-      {/* Main Landing Content with all sections preserved */}
+      {/* Main Landing Sections */}
       <main className="flex-1">
+        {/* 2. Hero */}
         <Hero />
+
+        {/* 3. VideoShowcase */}
         <VideoShowcase />
+
+        {/* 4. Features */}
         <Features />
+
+        {/* 5. HowItWorks */}
         <HowItWorks />
+
+        {/* 6. FAQ */}
         <FAQ />
-        <FinalCTA />
       </main>
 
-      {/* Site Footer */}
+      {/* 7. Footer */}
       <Footer />
     </div>
   )
