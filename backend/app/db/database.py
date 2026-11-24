@@ -1,4 +1,5 @@
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from typing import Optional, Dict, Any, Generator, List, Tuple
 from app.core.config import settings
@@ -10,8 +11,9 @@ def get_db_connection() -> Generator[sqlite3.Connection, None, None]:
     conn = sqlite3.connect(settings.db_path, timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
-        # Enable WAL mode for better concurrency
+        # Enable WAL mode for better concurrency and enforce foreign key constraints
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
         yield conn
         conn.commit()
     except Exception:
@@ -87,6 +89,53 @@ def init_db() -> None:
         )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_videos_original_filename ON videos(original_filename);"
+        )
+
+        # 5. Ensure Phase 3 transcripts and transcript_segments tables exist (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transcripts (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL UNIQUE REFERENCES videos(id) ON DELETE CASCADE,
+                language TEXT,
+                language_probability REAL,
+                audio_duration REAL NOT NULL DEFAULT 0.0,
+                processing_duration REAL NOT NULL DEFAULT 0.0,
+                full_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'COMPLETED',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transcript_segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transcript_id TEXT NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
+                segment_index INTEGER NOT NULL,
+                start_time REAL NOT NULL CHECK (start_time >= 0.0),
+                end_time REAL NOT NULL CHECK (end_time > start_time),
+                text TEXT NOT NULL,
+                avg_log_probability REAL,
+                no_speech_probability REAL,
+                UNIQUE (transcript_id, segment_index)
+            );
+            """
+        )
+
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_video_id ON transcripts(video_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_status ON transcripts(status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcript_segments_transcript_id ON transcript_segments(transcript_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcript_segments_order ON transcript_segments(transcript_id, segment_index);"
         )
 
 
@@ -292,3 +341,152 @@ def get_storage_db_stats() -> Dict[str, Any]:
         )
         row = cursor.fetchone()
         return dict(row) if row else {"total_count": 0, "total_bytes": 0}
+
+
+def save_transcript(
+    video_id: str,
+    formatted_transcript: Any,
+    status: str = "COMPLETED",
+    transcript_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Save or atomically replace the current transcript and its segments for a video.
+    Rolls back the entire transaction if any step fails.
+    """
+    payload = (
+        formatted_transcript.to_dict()
+        if hasattr(formatted_transcript, "to_dict")
+        else dict(formatted_transcript)
+    )
+    segments = payload.get("segments", [])
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+
+        # Verify target video exists
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+
+        # Check if a transcript already exists for this video (re-transcription case)
+        cursor.execute("SELECT id FROM transcripts WHERE video_id = ?;", (video_id,))
+        existing = cursor.fetchone()
+
+        if existing is not None:
+            active_transcript_id = existing["id"]
+            cursor.execute(
+                """
+                UPDATE transcripts SET
+                    language = ?,
+                    language_probability = ?,
+                    audio_duration = ?,
+                    processing_duration = ?,
+                    full_text = ?,
+                    status = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?;
+                """,
+                (
+                    payload.get("language"),
+                    payload.get("language_probability"),
+                    payload.get("audio_duration", 0.0),
+                    payload.get("processing_duration", 0.0),
+                    payload.get("full_text", ""),
+                    status,
+                    active_transcript_id,
+                ),
+            )
+            cursor.execute(
+                "DELETE FROM transcript_segments WHERE transcript_id = ?;",
+                (active_transcript_id,),
+            )
+        else:
+            active_transcript_id = transcript_id or str(uuid.uuid4())
+            cursor.execute(
+                """
+                INSERT INTO transcripts (
+                    id, video_id, language, language_probability,
+                    audio_duration, processing_duration, full_text, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    active_transcript_id,
+                    video_id,
+                    payload.get("language"),
+                    payload.get("language_probability"),
+                    payload.get("audio_duration", 0.0),
+                    payload.get("processing_duration", 0.0),
+                    payload.get("full_text", ""),
+                    status,
+                ),
+            )
+
+        if segments:
+            segment_rows = [
+                (
+                    active_transcript_id,
+                    seg["segment_index"],
+                    seg["start_time"],
+                    seg["end_time"],
+                    seg["text"],
+                    seg.get("avg_log_probability"),
+                    seg.get("no_speech_probability"),
+                )
+                for seg in segments
+            ]
+            cursor.executemany(
+                """
+                INSERT INTO transcript_segments (
+                    transcript_id, segment_index, start_time, end_time,
+                    text, avg_log_probability, no_speech_probability
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                segment_rows,
+            )
+
+        cursor.execute("SELECT * FROM transcripts WHERE id = ?;", (active_transcript_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def get_transcript_by_video_id(video_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve transcript metadata record for a given video ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM transcripts WHERE video_id = ?;", (video_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_transcript_segments(transcript_id: str) -> List[Dict[str, Any]]:
+    """Retrieve transcript segments ordered chronologically by segment_index."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM transcript_segments
+            WHERE transcript_id = ?
+            ORDER BY segment_index ASC;
+            """,
+            (transcript_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def get_transcript_with_segments(video_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve transcript metadata along with its ordered segments for a video ID."""
+    transcript = get_transcript_by_video_id(video_id)
+    if transcript is None:
+        return None
+    transcript["segments"] = get_transcript_segments(transcript["id"])
+    return transcript
+
+
+def delete_transcript_by_video_id(video_id: str) -> bool:
+    """Delete transcript (and cascade segments) for a video ID. Returns True if deleted."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM transcripts WHERE video_id = ?;", (video_id,))
+        return cursor.rowcount > 0

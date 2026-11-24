@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -39,6 +40,11 @@ class Settings(BaseSettings):
         validation_alias="FFMPEG_TIMEOUT_SECONDS",
         description="Timeout in seconds for FFmpeg thumbnail generation",
     )
+    ffmpeg_audio_timeout_seconds: float = Field(
+        default=60.0,
+        validation_alias="FFMPEG_AUDIO_TIMEOUT_SECONDS",
+        description="Timeout in seconds for FFmpeg audio extraction",
+    )
 
     # YouTube Ingestion Configuration
     youtube_max_duration_seconds: int = Field(
@@ -62,6 +68,38 @@ class Settings(BaseSettings):
         description="Number of retries for YouTube download requests",
     )
 
+    # Faster-Whisper Transcription Configuration (Phase 3)
+    whisper_model_size: str = Field(
+        default="small",
+        validation_alias="WHISPER_MODEL_SIZE",
+        description="Faster-Whisper model size (e.g. tiny, base, small, medium, large-v3)",
+    )
+    whisper_device: str = Field(
+        default="cpu",
+        validation_alias="WHISPER_DEVICE",
+        description="Hardware inference device for transcription (cpu)",
+    )
+    whisper_compute_type: str = Field(
+        default="int8",
+        validation_alias="WHISPER_COMPUTE_TYPE",
+        description="Quantized computation precision for CPU inference (int8)",
+    )
+    whisper_language: Optional[str] = Field(
+        default=None,
+        validation_alias="WHISPER_LANGUAGE",
+        description="Spoken language code for transcription (None for automatic detection)",
+    )
+    whisper_beam_size: int = Field(
+        default=5,
+        validation_alias="WHISPER_BEAM_SIZE",
+        description="Beam size for transcription decoding search",
+    )
+    whisper_vad_filter: bool = Field(
+        default=True,
+        validation_alias="WHISPER_VAD_FILTER",
+        description="Enable Silero VAD speech filter to suppress non-speech intervals",
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -77,6 +115,10 @@ class Settings(BaseSettings):
     @property
     def thumbnails_dir(self) -> Path:
         return self.storage_dir / "thumbnails"
+
+    @property
+    def audio_dir(self) -> Path:
+        return self.storage_dir / "audio"
 
     @property
     def uploads_dir(self) -> Path:
@@ -121,6 +163,7 @@ class Settings(BaseSettings):
             self.storage_dir,
             self.videos_dir,
             self.thumbnails_dir,
+            self.audio_dir,
             self.uploads_dir,
             self.temp_dir,
             self.exports_dir,
