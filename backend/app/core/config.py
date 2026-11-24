@@ -1,14 +1,75 @@
+from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Base directory resolved reliably to the backend root directory
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
+
 
 class Settings(BaseSettings):
     app_name: str = "Clippora"
     app_version: str = "0.1.0"
     debug: bool = True
 
+    # Storage Configuration
+    storage_dir: Path = Field(
+        default=BASE_DIR / "storage",
+        validation_alias="STORAGE_DIR",
+        description="Base directory for managed local media storage",
+    )
+    max_upload_size_mb: int = Field(
+        default=500,
+        validation_alias="MAX_UPLOAD_SIZE_MB",
+        description="Maximum allowed video upload size in megabytes",
+    )
+    allowed_extensions: list[str] = Field(
+        default=[".mp4", ".mov", ".mkv", ".webm"],
+        validation_alias="ALLOWED_EXTENSIONS",
+        description="List of supported video file extensions",
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        extra="ignore"
+        extra="ignore",
+        populate_by_name=True,
     )
+
+    # Managed storage subdirectory paths
+    @property
+    def uploads_dir(self) -> Path:
+        return self.storage_dir / "uploads"
+
+    @property
+    def temp_dir(self) -> Path:
+        return self.storage_dir / "temp"
+
+    @property
+    def exports_dir(self) -> Path:
+        return self.storage_dir / "exports"
+
+    # Direct uppercase property aliases
+    @property
+    def STORAGE_DIR(self) -> Path:
+        return self.storage_dir
+
+    @property
+    def MAX_UPLOAD_SIZE_MB(self) -> int:
+        return self.max_upload_size_mb
+
+    @property
+    def ALLOWED_EXTENSIONS(self) -> list[str]:
+        return self.allowed_extensions
+
+    def init_storage(self) -> None:
+        """Create storage directories if they do not exist."""
+        for directory in [
+            self.storage_dir,
+            self.uploads_dir,
+            self.temp_dir,
+            self.exports_dir,
+        ]:
+            directory.mkdir(parents=True, exist_ok=True)
+
 
 settings = Settings()

@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@theme {
+  /* Brand color system: Tape & Timeline */
+  --color-primary-bg: #FFFFFF;
+  --color-primary-text: #0A0A0A;
+  --color-accent: #FF2E63;
+  --color-accent-hover: #E01E53;
+  --color-secondary-surface: #0A0A0A;
+  --color-highlight: #FFE600;
+  --color-secondary-bg: #F5F5F5;
+
+  /* Aliases for straightforward utility usage */
+  --color-brand-pink: #FF2E63;
+  --color-brand-yellow: #FFE600;
+  --color-brand-black: #0A0A0A;
+  --color-brand-white: #FFFFFF;
+
+  /* Neutral and surface shades */
+  --color-surface-subtle: #F5F5F5;
+  --color-surface-muted: #EAEAEB;
+  --color-border-dark: #0A0A0A;
+  --color-border-subtle: #E2E2E5;
+
+  /* Typography */
+  --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Courier New', monospace;
+
+  /* Editorial border radii */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-2xl: 20px;
+}
+
+/* Global Reset & Defaults */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: light;
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: #FFFFFF;
+  color: #0A0A0A;
+  font-family: var(--font-sans);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+}
+
+#root {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* High-contrast Text Selection */
+::selection {
+  background-color: #FFE600;
+  color: #0A0A0A;
+}
+
+/* Reusable Tape & Timeline Visual Patterns */
+@utility tape-yellow {
+  background-color: #FFE600;
+  color: #0A0A0A;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  border: 2px solid #0A0A0A;
+  box-shadow: 2px 2px 0px 0px #0A0A0A;
+}
+
+@utility tape-pink {
+  background-color: #FF2E63;
+  color: #FFFFFF;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  border: 2px solid #0A0A0A;
+  box-shadow: 2px 2px 0px 0px #0A0A0A;
+}
+
+@utility box-editorial {
+  background-color: #FFFFFF;
+  border: 2px solid #0A0A0A;
+  box-shadow: 4px 4px 0px 0px #0A0A0A;
+}
+
+@utility box-editorial-dark {
+  background-color: #0A0A0A;
+  color: #FFFFFF;
+  border: 2px solid #0A0A0A;
+  box-shadow: 4px 4px 0px 0px #FFE600;
+}
+
+@utility timeline-track {
+  background-color: #0A0A0A;
+  border: 2px solid #0A0A0A;
+}
