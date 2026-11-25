@@ -1,6 +1,39 @@
 from app.services.video_metadata import extract_video_metadata, is_ffprobe_available
 from app.services.thumbnail_service import generate_video_thumbnail, is_ffmpeg_available
 from app.services.audio_service import extract_audio_from_video, verify_audio_file
+from app.services.rendering_service import (
+    FFmpegNotFoundError,
+    FFprobeNotFoundError,
+    RenderingError,
+    RenderingExecutionError,
+    RenderingExecutionResult,
+    RenderingSecurityError,
+    RenderingTimeoutError,
+    cleanup_rendered_file,
+    cleanup_stranded_temporary_artifacts,
+    execute_ffmpeg_command,
+    generate_rendered_filename,
+    get_ffmpeg_version,
+    get_ffprobe_version,
+    resolve_ffmpeg_path,
+    resolve_ffprobe_path,
+    sanitize_rendering_error,
+    validate_rendering_environment,
+)
+from app.services.clip_extraction_service import (
+    ClipExtractionError,
+    ClipExtractionResult,
+    ClipValidationError,
+    CorruptSourceVideoError,
+    InsufficientDiskSpaceError,
+    InvalidTimestampError,
+    SourceFileNotFoundError,
+    SourceVideoNotFoundError,
+    build_extraction_ffmpeg_args,
+    extract_clip,
+    extract_clip_for_candidate,
+    validate_extracted_clip,
+)
 from app.services.youtube_service import (
     validate_youtube_url,
     download_youtube_video,
@@ -11,11 +44,44 @@ from app.services.transcription import (
     get_whisper_model_manager,
     is_faster_whisper_available,
 )
+from app.services.moment_detection_pipeline import (
+    detect_moments_for_video,
+    detect_moments_from_segments,
+)
+from app.services.clip_selection_service import (
+    ClipSelectionResult,
+    DeterministicClipSelector,
+    select_final_clips,
+)
+from app.services.boundary_optimization_service import (
+    DeterministicBoundarySelector,
+    optimize_candidate_boundaries,
+    optimize_candidates_boundaries,
+)
+from app.services.context_hook_service import (
+    DeterministicHookAnalyzer,
+    analyze_candidate_context_and_hook,
+    analyze_context,
+    detect_hook,
+)
+from app.services.moment_scoring_service import (
+    DeterministicMomentScorer,
+    classify_candidate_category,
+    score_candidate,
+    score_candidates,
+)
 from app.services.transcript_formatter import (
     FormattedSegment,
     FormattedTranscript,
     TranscriptValidationError,
     format_and_validate_transcript,
+)
+from app.services.transcription_worker import (
+    QueueFullError,
+    TranscriptionWorker,
+    WorkerSubmissionError,
+    WorkerUnavailableError,
+    get_transcription_worker,
 )
 from app.services.transcription_service import (
     AudioValidationError,
@@ -57,4 +123,49 @@ __all__ = [
     "FormattedTranscript",
     "TranscriptValidationError",
     "format_and_validate_transcript",
+    "DeterministicMomentScorer",
+    "classify_candidate_category",
+    "score_candidate",
+    "score_candidates",
+    "DeterministicHookAnalyzer",
+    "analyze_candidate_context_and_hook",
+    "analyze_context",
+    "detect_hook",
+    "DeterministicBoundarySelector",
+    "optimize_candidate_boundaries",
+    "optimize_candidates_boundaries",
+    "ClipSelectionResult",
+    "DeterministicClipSelector",
+    "select_final_clips",
+    "detect_moments_for_video",
+    "detect_moments_from_segments",
+    "execute_ffmpeg_command",
+    "generate_rendered_filename",
+    "get_ffmpeg_version",
+    "get_ffprobe_version",
+    "resolve_ffmpeg_path",
+    "resolve_ffprobe_path",
+    "validate_rendering_environment",
+    "cleanup_rendered_file",
+    "cleanup_stranded_temporary_artifacts",
+    "sanitize_rendering_error",
+    "RenderingError",
+    "FFmpegNotFoundError",
+    "FFprobeNotFoundError",
+    "RenderingTimeoutError",
+    "RenderingExecutionError",
+    "RenderingSecurityError",
+    "RenderingExecutionResult",
+    "ClipExtractionError",
+    "ClipExtractionResult",
+    "ClipValidationError",
+    "CorruptSourceVideoError",
+    "InsufficientDiskSpaceError",
+    "InvalidTimestampError",
+    "SourceFileNotFoundError",
+    "SourceVideoNotFoundError",
+    "build_extraction_ffmpeg_args",
+    "extract_clip",
+    "extract_clip_for_candidate",
+    "validate_extracted_clip",
 ]

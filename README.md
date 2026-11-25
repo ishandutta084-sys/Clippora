@@ -38,6 +38,42 @@ python -m uvicorn app.main:app --reload
 All automated tests use isolated temporary storage environments and mocked external APIs:
 
 ```powershell
+# Phase 5.2: Timestamp-based clip extraction & FFprobe validation
+& "backend\.venv\Scripts\python.exe" backend\tests\test_clip_extraction.py
+
+# Phase 5.1: FFmpeg rendering foundation & subprocess security
+& "backend\.venv\Scripts\python.exe" backend\tests\test_rendering_foundation.py
+
+# Phase 4.7: Full end-to-end moment detection audit
+& "backend\.venv\Scripts\python.exe" backend\tests\test_e2e_moment_detection.py
+
+# Phase 4.6: Quality filtering, ranking, and requested clip selection
+& "backend\.venv\Scripts\python.exe" backend\tests\test_clip_selection.py
+
+# Phase 4.5: Clip start & end timestamp optimization
+& "backend\.venv\Scripts\python.exe" backend\tests\test_boundary_optimization.py
+
+# Phase 4.4: Context analysis and hook detection
+& "backend\.venv\Scripts\python.exe" backend\tests\test_context_and_hooks.py
+
+# Phase 4.3: Deterministic moment scoring engine
+& "backend\.venv\Scripts\python.exe" backend\tests\test_moment_scoring.py
+
+# Phase 4.2: Deterministic transcript-based candidate extraction
+& "backend\.venv\Scripts\python.exe" backend\tests\test_candidate_extraction.py
+
+# Phase 4.1: AI moment detection architecture & context windowing
+& "backend\.venv\Scripts\python.exe" backend\tests\test_moment_detection_architecture.py
+
+# Phase 3.7: Real end-to-end transcription pipeline audit (downloads small model if uncached)
+& "backend\.venv\Scripts\python.exe" backend\tests\test_e2e_transcription_pipeline.py
+
+# Background transcription jobs and worker lifecycle (mocked Faster-Whisper)
+& "backend\.venv\Scripts\python.exe" backend\tests\test_transcription_jobs.py
+
+# Transcription API endpoints (mocked Faster-Whisper, isolated DB/storage)
+& "backend\.venv\Scripts\python.exe" backend\tests\test_transcription_api.py
+
 # Transcript formatting and SQLite persistence
 & "backend\.venv\Scripts\python.exe" backend\tests\test_transcript_persistence.py
 
@@ -79,6 +115,11 @@ All automated tests use isolated temporary storage environments and mocked exter
 - `GET /api/videos/{video_id}/thumbnail` — Representative video thumbnail image
 - `DELETE /api/videos/{video_id}` — Safe cascade deletion of video, thumbnail, and database record
 - `GET /api/videos/storage/summary` — Storage statistics and disk consumption metrics
+- `POST /api/videos/{video_id}/transcribe` — Queue a background transcription job (`202 Accepted`) or return an existing active job
+- `GET /api/jobs/{job_id}` — Poll transcription job status, stage, progress, and timestamps
+- `POST /api/jobs/{job_id}/cancel` — Cancel a queued transcription job (`409` if already running/finished)
+- `GET /api/videos/{video_id}/transcript` — Retrieve saved transcript metadata, full text, and timestamped segments
+- `DELETE /api/videos/{video_id}/transcript` — Delete saved transcript and segments without deleting the video
 
 ## API Documentation
 
@@ -114,7 +155,65 @@ All automated tests use isolated temporary storage environments and mocked exter
   - `transcript_segments`: `id` (PK), `transcript_id` (FK -> `transcripts(id)` `ON DELETE CASCADE`), `segment_index`, `start_time` (`REAL >= 0`), `end_time` (`REAL > start_time`), `text`, `avg_log_probability`, `no_speech_probability`, `UNIQUE(transcript_id, segment_index)`.
 - **Re-Transcription & Migration**: `save_transcript()` runs inside a single transaction with `PRAGMA foreign_keys = ON`, updating/replacing the existing transcript and segments for a `video_id` without creating duplicates or partial writes. `init_db()` creates the new tables and indexes idempotently without modifying existing Phase 2 `videos` rows.
 
+## Transcription API & Background Jobs (Tasks 3.5–3.6)
+
+- **Job Lifecycle**: `POST /api/videos/{video_id}/transcribe` validates the video and optional `{"language": "..."}` override, creates (or reuses an active) `queued` job in `transcription_jobs`, submits it to `TranscriptionWorker`, and returns `202 Accepted` with `status_url` (`/api/jobs/{job_id}`).
+- **Stages & Honest Progress**: `queued` (0%) → `extracting_audio` (10%) → `transcribing` (40%) → `saving_transcript` (85%) → `completed` (100%), or `failed` / `cancelled`.
+- **Example `202 Accepted` Response**: `{"job_id": "...", "video_id": "...", "status": "queued", "progress": 0, "current_stage": "queued", "status_url": "/api/jobs/..."}`
+- **Worker Configuration & Concurrency**: `TRANSCRIPTION_WORKER_CONCURRENCY` (default `1`, max `4`) and `TRANSCRIPTION_MAX_QUEUED_JOBS` (default `10`) bound memory usage on 16GB RAM systems and prevent simultaneous Whisper model initialization.
+- **Cancellation & Crash Limitations**: `POST /api/jobs/{job_id}/cancel` cancels `queued` jobs before execution while preserving any previously saved transcript; running (`processing`) jobs cannot be force-killed safely and return `409 Conflict`. This local in-process `ThreadPoolExecutor` queue is not durable across unexpected process crashes or restarts.
+- **`GET /api/videos/{video_id}/transcript` & `DELETE /api/videos/{video_id}/transcript`**: Retrieve or delete saved transcripts (`ON DELETE CASCADE` to segments) without deleting the original video.
+
+## AI Moment Detection Architecture (Phase 4, Task 4.1)
+
+- **Modular Package (`backend/app/services/moment_detection/`)**:
+  - `models.py`: `MomentCategory` enum (`storytelling`, `educational`, `funny`, `emotional`, `controversial`, `surprising`, `motivational`, `opinion`, `unknown`), `TranscriptContextSegment`, `TranscriptContextWindow`, and `MomentCandidate` with strict finite timestamp, duration, and score validation.
+  - `context_preparer.py`: `prepare_transcript_context_windows()` and `build_context_windows_from_segments()` read saved transcripts in chronological order, preserve original timestamps and text, avoid unnecessary sentence splits, and retain surrounding context.
+  - `interfaces.py`: Protocol contracts for `CandidateExtractor`, `CandidateScorer`, `HookAnalyzer`, `BoundarySelector`, `QualityFilterAndRanker`, and `MomentSelector`.
+  - `candidate_extractor.py`: `TranscriptCandidateExtractor`, `extract_candidates_from_video()`, and `extract_candidates_from_segments()` deterministically group chronological segments into 15–30s candidate windows (`MOMENT_MIN_DURATION_SECONDS`..`MOMENT_MAX_DURATION_SECONDS`), preferring sentence-ending boundaries while preserving exact timestamps and text without fabricating categories, hooks, or scores.
+- **Scoring Engine (`backend/app/services/moment_scoring_service.py`, Task 4.3)**:
+  - `score_candidate()` / `DeterministicMomentScorer` computes normalized `0–100` `engagement_score` (weighted sum of `curiosity_hook`, `opinion_contrast`, `storytelling`, `emotional_surprise`, `question_opening`, `payoff_ending`), normalized `0–100` `quality_score` (weighted sum of `transcript_reliability`, `coherence`, `sentence_boundaries`, `speech_density`), and conservative `MomentCategory` classification (`MOMENT_CATEGORY_MIN_CONFIDENCE=2`, falling back to `unknown` on weak or tied signals). These are deterministic heuristic ranking signals, not virality predictions.
+- **Context & Hook Detection (`backend/app/services/context_hook_service.py`, Task 4.4)**:
+  - `analyze_candidate_context_and_hook()` / `DeterministicHookAnalyzer` evaluates standalone context completeness (`context_score` 0–100, `starts_mid_sentence`, `has_complete_thought`, `has_clear_ending`, `missing_context_indicators`) and extracts verbatim opening hooks (`hook_text`, `hook_type`, `hook_score` 0–100) only when meeting `MOMENT_HOOK_MIN_SCORE` (`35.0`), without rewriting words or altering existing scores/timestamps.
+- **Timestamp Optimization (`backend/app/services/boundary_optimization_service.py`, Task 4.5)**:
+  - `optimize_candidate_boundaries()` / `DeterministicBoundarySelector` refines start/end boundaries using only actual segment timestamps (never inventing word-level timings), preferring clean sentence boundaries, hook preservation, and `MOMENT_MIN_DURATION_SECONDS`..`MOMENT_MAX_DURATION_SECONDS` (`15–30s`) within `video_duration`, updating `transcript_text` when boundaries change and recording `boundary_optimization` metadata.
+- **Quality Filtering & Clip Selection (`backend/app/services/clip_selection_service.py`, Task 4.6)**:
+  - `select_final_clips()` / `DeterministicClipSelector` enforces eligibility (valid timestamps, `15–30s` duration, non-empty text, `is_suitable`, `MOMENT_SELECTION_MIN_QUALITY_SCORE=50.0`, `MOMENT_CONTEXT_MIN_SCORE=40.0`), computes normalized `0–100` `ranking_score` (`engagement=30`, `quality=30`, `context=15`, `hook=15`, `boundary=10`), removes exact duplicates and high-overlap clips (`MOMENT_MAX_OVERLAP_RATIO=0.5`), applies a gentle diversity tie-breaker (`MOMENT_DIVERSITY_PENALTY=2.0`), and selects up to `10`, `30`, `50`, or `100` clips without fabricating artificial clips.
+- **Configuration**: `MOMENT_MIN_DURATION_SECONDS` (`15.0`), `MOMENT_MAX_DURATION_SECONDS` (`30.0`), `MOMENT_MIN_QUALITY_SCORE` (`0.5`), `MOMENT_MAX_CANDIDATES_PER_VIDEO` (`10`), `MOMENT_CONTEXT_WINDOW_SECONDS` (`45.0`), and `MOMENT_CONTEXT_OVERLAP_SEGMENTS` (`1`).
+
 ## Development Status
 
-Phase 1 (Foundation & Architecture) and Phase 2 (Video Ingestion & Local Storage) are fully complete and verified.
-Phase 3 (AI Transcription & Moment Detection) is in progress: Tasks 3.1, 3.2, 3.3, and 3.4 are complete.
+Phase 1 (Foundation & Architecture), Phase 2 (Video Ingestion & Local Storage), Phase 3 (AI Transcription & Background Jobs), and Phase 4 (AI Moment Detection & Video Processing) are complete and verified.
+Phase 5 (Rendering & Export) is in progress: Tasks 5.1 (FFmpeg rendering foundation) and 5.2 (timestamp-based clip extraction) are complete.
+
+## FFmpeg Rendering Foundation (Phase 5, Task 5.1)
+
+- **Architecture (`backend/app/services/rendering_service.py`)**:
+  - `resolve_ffmpeg_path()` and `resolve_ffprobe_path()`: Resolve executable paths prioritizing configured `settings.ffmpeg_path` / `settings.ffprobe_path` with graceful fallback to system `PATH`.
+  - `get_ffmpeg_version()` and `get_ffprobe_version()`: Run `-version` and extract clean version strings using regex matching across release builds and git snapshots.
+  - `validate_rendering_environment()`: Performs complete health check returning structured dictionary with binary paths, versions, storage paths, and availability status.
+  - `execute_ffmpeg_command()`: Secure subprocess execution wrapper using argument lists (`shell=False`, null byte checks), timeout handling, atomic temporary writes (`.tmp_<uuid>_<output_name>` atomically renamed on returncode 0), automatic unlinking of partial files on failure/timeout, stderr path sanitization (`sanitize_rendering_error`), and path traversal prevention.
+  - Master Video Protection: Enforces that rendered outputs reside inside `settings.storage_dir`, strictly rejects outputs targeting `settings.videos_dir`, rejects collision with any source input video, and prevents accidental file overwrites when `overwrite=False`.
+  - Storage & Utilities: `generate_rendered_filename()` generates collision-resistant UUID-based filenames in `backend/storage/rendered/`; `cleanup_rendered_file()` safely unlinks clips inside storage; and `cleanup_stranded_temporary_artifacts()` purges orphaned `.tmp_*` files older than a configurable threshold.
+- **Rendering Configuration (`backend/app/core/config.py`)**:
+  - `FFMPEG_PATH`: Optional custom absolute path to `ffmpeg` binary.
+  - `FFPROBE_PATH`: Optional custom absolute path to `ffprobe` binary.
+  - `RENDERING_TIMEOUT_SECONDS`: Default execution timeout in seconds (`60.0`).
+  - `RENDERING_VIDEO_CODEC`: Default video codec (`libx264`).
+  - `RENDERING_AUDIO_CODEC`: Default audio codec (`aac`).
+  - `RENDERING_PIXEL_FORMAT`: Default pixel format (`yuv420p`).
+  - `RENDERING_PRESET`: Default compression/speed preset (`medium`).
+  - `RENDERING_CONTAINER`: Default container format (`mp4`).
+  - Dedicated storage directory: `backend/storage/rendered/` initialized via `settings.init_storage()`.
+
+## Timestamp-Based Clip Extraction (Phase 5, Task 5.2)
+
+- **Service (`backend/app/services/clip_extraction_service.py`)**:
+  - `extract_clip(video_id, candidate_id, start_time, end_time)` and `extract_clip_for_candidate(candidate)` validate candidate IDs, finite/non-negative/ordered timestamps, source video existence in SQLite and `backend/storage/videos/`, duration bounds, and minimum free disk space (`CLIP_EXTRACTION_MIN_FREE_DISK_MB=50`) before rendering into `backend/storage/rendered/` using UUID-based filenames.
+- **FFmpeg Seeking Strategy & Accuracy Trade-off**:
+  - Places `-ss <start_time>` before `-i` (input seeking) combined with `-t <duration>`, frame-accurate re-encoding (`libx264` + `aac` or `-an` for silent sources), `-af aresample=async=1:first_pts=0`, `-avoid_negative_ts make_zero`, and `-movflags +faststart`.
+  - *Trade-off*: Stream copying (`-c copy`) is faster but snaps to keyframes (often drifting 2–10s and risking A/V desync). Re-encoding is slower on CPU, but guarantees frame-accurate cuts, A/V synchronization, and immediate MP4 playability.
+  - *Accuracy Limitations*: Output duration is validated against `CLIP_EXTRACTION_DURATION_TOLERANCE_SECONDS` (default `1.0s`) to account for frame-rate quantization and AAC audio frame padding.
+- **Output Validation & Database Persistence**:
+  - `validate_extracted_clip()` uses FFprobe (`extract_video_metadata`) to confirm non-zero size, valid MP4 container, video stream, matching audio presence, and duration within tolerance. Failed validations delete incomplete files and mark the `clips` row `FAILED`.
+  - `clips` SQLite table (`backend/app/db/database.py`) tracks `id`, `video_id` (`ON DELETE CASCADE`), `candidate_id`, `start_time`, `end_time`, `requested_duration`, `actual_duration`, `stored_filename`, `file_size`, `status`, `error_message`, `created_at`, and `updated_at`.

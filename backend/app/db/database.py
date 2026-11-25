@@ -138,6 +138,79 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_transcript_segments_order ON transcript_segments(transcript_id, segment_index);"
         )
 
+        # 6. Ensure Phase 3 transcription_jobs table exists (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transcription_jobs (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued', 'processing', 'completed', 'failed', 'cancelled')),
+                progress INTEGER NOT NULL DEFAULT 0
+                    CHECK (progress >= 0 AND progress <= 100),
+                current_stage TEXT NOT NULL DEFAULT 'queued',
+                language_requested TEXT,
+                error_message TEXT,
+                transcript_id TEXT REFERENCES transcripts(id) ON DELETE SET NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcription_jobs_video_id ON transcription_jobs(video_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcription_jobs_status ON transcription_jobs(status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcription_jobs_created_at ON transcription_jobs(created_at);"
+        )
+        cursor.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_transcription_jobs_active_video
+            ON transcription_jobs(video_id)
+            WHERE status IN ('queued', 'processing');
+            """
+        )
+
+        # 7. Ensure Phase 5 clips table exists (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clips (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                candidate_id TEXT NOT NULL,
+                start_time REAL NOT NULL CHECK (start_time >= 0.0),
+                end_time REAL NOT NULL CHECK (end_time > start_time),
+                requested_duration REAL NOT NULL CHECK (requested_duration > 0.0),
+                actual_duration REAL,
+                stored_filename TEXT,
+                file_size INTEGER,
+                status TEXT NOT NULL DEFAULT 'PENDING'
+                    CHECK (status IN ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED')),
+                error_message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clips_video_id ON clips(video_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clips_candidate_id ON clips(candidate_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clips_status ON clips(status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clips_created_at ON clips(created_at);"
+        )
+
 
 def insert_video(
     video_id: str,
@@ -489,4 +562,271 @@ def delete_transcript_by_video_id(video_id: str) -> bool:
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM transcripts WHERE video_id = ?;", (video_id,))
+        return cursor.rowcount > 0
+
+
+# =========================================================================
+# TRANSCRIPTION JOB OPERATIONS (Phase 3, Task 3.6)
+# =========================================================================
+
+
+def get_transcription_job(job_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a transcription job record by job ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM transcription_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_active_transcription_job_for_video(video_id: str) -> Optional[Dict[str, Any]]:
+    """Return the active ('queued' or 'processing') job for a video, if any."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM transcription_jobs
+            WHERE video_id = ? AND status IN ('queued', 'processing')
+            LIMIT 1;
+            """,
+            (video_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def count_active_transcription_jobs() -> int:
+    """Count total active ('queued' or 'processing') transcription jobs."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM transcription_jobs WHERE status IN ('queued', 'processing');"
+        )
+        return int(cursor.fetchone()[0])
+
+
+def create_transcription_job(
+    job_id: str,
+    video_id: str,
+    language_requested: Optional[str] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Create a new queued transcription job for a video, or return an existing active job.
+    Returns (job_dict, created_new: bool).
+    """
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+            if cursor.fetchone() is None:
+                raise LookupError(f"Video '{video_id}' does not exist.")
+
+            cursor.execute(
+                """
+                SELECT * FROM transcription_jobs
+                WHERE video_id = ? AND status IN ('queued', 'processing')
+                LIMIT 1;
+                """,
+                (video_id,),
+            )
+            existing = cursor.fetchone()
+            if existing is not None:
+                return dict(existing), False
+
+            cursor.execute(
+                """
+                INSERT INTO transcription_jobs (
+                    id, video_id, status, progress, current_stage, language_requested
+                )
+                VALUES (?, ?, 'queued', 0, 'queued', ?);
+                """,
+                (job_id, video_id, language_requested),
+            )
+            cursor.execute("SELECT * FROM transcription_jobs WHERE id = ?;", (job_id,))
+            row = cursor.fetchone()
+            return dict(row), True
+    except sqlite3.IntegrityError:
+        existing_job = get_active_transcription_job_for_video(video_id)
+        if existing_job is not None:
+            return existing_job, False
+        raise
+
+
+def update_transcription_job_stage(
+    job_id: str,
+    *,
+    status: str,
+    progress: int,
+    current_stage: str,
+    error_message: Optional[str] = None,
+    transcript_id: Optional[str] = None,
+    set_started: bool = False,
+    set_completed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Update transcription job status, progress, stage, and optional timestamps."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        started_sql = ", started_at = COALESCE(started_at, CURRENT_TIMESTAMP)" if set_started else ""
+        completed_sql = ", completed_at = CURRENT_TIMESTAMP" if set_completed else ""
+        cursor.execute(
+            f"""
+            UPDATE transcription_jobs SET
+                status = ?,
+                progress = ?,
+                current_stage = ?,
+                error_message = ?,
+                transcript_id = COALESCE(?, transcript_id),
+                updated_at = CURRENT_TIMESTAMP
+                {started_sql}
+                {completed_sql}
+            WHERE id = ?;
+            """,
+            (
+                status,
+                progress,
+                current_stage,
+                error_message,
+                transcript_id,
+                job_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM transcription_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def cancel_queued_transcription_job(job_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Atomically cancel a job only if it is currently 'queued'.
+    Returns updated job dict if cancelled, or None if job was not queued.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE transcription_jobs SET
+                status = 'cancelled',
+                current_stage = 'cancelled',
+                completed_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'queued';
+            """,
+            (job_id,),
+        )
+        if cursor.rowcount == 0:
+            return None
+        cursor.execute("SELECT * FROM transcription_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Rendered Clips Persistence Helpers
+# ---------------------------------------------------------------------------
+
+def create_clip_record(
+    clip_id: str,
+    video_id: str,
+    candidate_id: str,
+    start_time: float,
+    end_time: float,
+    requested_duration: float,
+    status: str = "PENDING",
+) -> Dict[str, Any]:
+    """Insert a new clip extraction record into SQLite."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+
+        cursor.execute(
+            """
+            INSERT INTO clips (
+                id, video_id, candidate_id, start_time, end_time,
+                requested_duration, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                clip_id,
+                video_id,
+                candidate_id,
+                start_time,
+                end_time,
+                requested_duration,
+                status,
+            ),
+        )
+        cursor.execute("SELECT * FROM clips WHERE id = ?;", (clip_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def update_clip_record(
+    clip_id: str,
+    *,
+    status: str,
+    actual_duration: Optional[float] = None,
+    stored_filename: Optional[str] = None,
+    file_size: Optional[int] = None,
+    error_message: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update a clip extraction record's status, output metadata, or error message."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE clips SET
+                status = ?,
+                actual_duration = COALESCE(?, actual_duration),
+                stored_filename = COALESCE(?, stored_filename),
+                file_size = COALESCE(?, file_size),
+                error_message = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (
+                status,
+                actual_duration,
+                stored_filename,
+                file_size,
+                error_message,
+                clip_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM clips WHERE id = ?;", (clip_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_clip_by_id(clip_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a clip record by its unique clip ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clips WHERE id = ?;", (clip_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_clips_by_video_id(video_id: str) -> List[Dict[str, Any]]:
+    """Retrieve all clip records associated with a source video ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM clips
+            WHERE video_id = ?
+            ORDER BY start_time ASC, created_at ASC;
+            """,
+            (video_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def delete_clip_by_id(clip_id: str) -> bool:
+    """Delete a clip record by its unique ID. Returns True if deleted."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM clips WHERE id = ?;", (clip_id,))
         return cursor.rowcount > 0
