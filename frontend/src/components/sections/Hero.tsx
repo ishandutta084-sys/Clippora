@@ -54,6 +54,9 @@ export const Hero = () => {
             <Button
               size="large"
               variant="secondary"
+              onClick={() =>
+                document.getElementById('clippora-studio')?.scrollIntoView({ behavior: 'smooth' })
+              }
               className="w-full sm:w-auto rounded-xl px-8 gap-2.5 text-base shadow-[4px_4px_0px_0px_#FFE600] hover:-translate-y-0.5 active:translate-y-0 transition-all"
             >
               <span>Start Clipping</span>
@@ -62,6 +65,9 @@ export const Hero = () => {
             <Button
               size="large"
               variant="outline"
+              onClick={() =>
+                document.getElementById('features')?.scrollIntoView({ behavior: 'smooth' })
+              }
               className="w-full sm:w-auto rounded-xl px-8 gap-2 text-base shadow-[4px_4px_0px_0px_#0A0A0A]"
             >
               <span>Explore Features</span>

@@ -211,6 +211,354 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_clips_created_at ON clips(created_at);"
         )
 
+        # 8. Ensure Phase 5 clip_variants table exists and supports smart_crop (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clip_variants (
+                id TEXT PRIMARY KEY,
+                source_clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                conversion_mode TEXT NOT NULL CHECK (conversion_mode IN ('fit', 'center_crop', 'smart_crop')),
+                requested_mode TEXT,
+                actual_mode TEXT,
+                detection_method TEXT,
+                sampled_frames INTEGER,
+                successful_detections INTEGER,
+                fallback_occurred INTEGER NOT NULL DEFAULT 0,
+                fallback_reason TEXT,
+                tracking_metadata TEXT,
+                output_filename TEXT,
+                width INTEGER NOT NULL CHECK (width > 0),
+                height INTEGER NOT NULL CHECK (height > 0),
+                file_size INTEGER,
+                duration_seconds REAL,
+                status TEXT NOT NULL DEFAULT 'PENDING'
+                    CHECK (status IN ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED')),
+                error_message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+
+        # Safe non-destructive migration for existing Task 5.3 clip_variants tables
+        cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='clip_variants';"
+        )
+        cv_row = cursor.fetchone()
+        if cv_row and "'smart_crop'" not in (cv_row["sql"] or ""):
+            cursor.execute(
+                """
+                CREATE TABLE clip_variants_new (
+                    id TEXT PRIMARY KEY,
+                    source_clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                    video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                    conversion_mode TEXT NOT NULL CHECK (conversion_mode IN ('fit', 'center_crop', 'smart_crop')),
+                    requested_mode TEXT,
+                    actual_mode TEXT,
+                    detection_method TEXT,
+                    sampled_frames INTEGER,
+                    successful_detections INTEGER,
+                    fallback_occurred INTEGER NOT NULL DEFAULT 0,
+                    fallback_reason TEXT,
+                    tracking_metadata TEXT,
+                    output_filename TEXT,
+                    width INTEGER NOT NULL CHECK (width > 0),
+                    height INTEGER NOT NULL CHECK (height > 0),
+                    file_size INTEGER,
+                    duration_seconds REAL,
+                    status TEXT NOT NULL DEFAULT 'PENDING'
+                        CHECK (status IN ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED')),
+                    error_message TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO clip_variants_new (
+                    id, source_clip_id, video_id, conversion_mode,
+                    requested_mode, actual_mode, output_filename,
+                    width, height, file_size, duration_seconds,
+                    status, error_message, created_at, updated_at
+                )
+                SELECT
+                    id, source_clip_id, video_id, conversion_mode,
+                    conversion_mode, conversion_mode, output_filename,
+                    width, height, file_size, duration_seconds,
+                    status, error_message, created_at, updated_at
+                FROM clip_variants;
+                """
+            )
+            cursor.execute("DROP TABLE clip_variants;")
+            cursor.execute("ALTER TABLE clip_variants_new RENAME TO clip_variants;")
+
+        cursor.execute("PRAGMA table_info(clip_variants);")
+        existing_cv_cols = {row["name"] for row in cursor.fetchall()}
+        cv_migrations = [
+            ("requested_mode", "TEXT"),
+            ("actual_mode", "TEXT"),
+            ("detection_method", "TEXT"),
+            ("sampled_frames", "INTEGER"),
+            ("successful_detections", "INTEGER"),
+            ("fallback_occurred", "INTEGER NOT NULL DEFAULT 0"),
+            ("fallback_reason", "TEXT"),
+            ("tracking_metadata", "TEXT"),
+        ]
+        for col_name, col_type in cv_migrations:
+            if col_name not in existing_cv_cols:
+                cursor.execute(f"ALTER TABLE clip_variants ADD COLUMN {col_name} {col_type};")
+
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_variants_source_clip_id ON clip_variants(source_clip_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_variants_video_id ON clip_variants(video_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_variants_status ON clip_variants(status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_variants_created_at ON clip_variants(created_at);"
+        )
+
+        # 9. Ensure Phase 5 subtitles table exists (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS subtitles (
+                id TEXT PRIMARY KEY,
+                clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                transcript_id TEXT REFERENCES transcripts(id) ON DELETE SET NULL,
+                subtitle_format TEXT NOT NULL CHECK (subtitle_format IN ('srt', 'vtt')),
+                stored_filename TEXT,
+                cue_count INTEGER NOT NULL DEFAULT 0,
+                file_size INTEGER,
+                status TEXT NOT NULL DEFAULT 'PENDING'
+                    CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
+                error_message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subtitles_clip_id ON subtitles(clip_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subtitles_transcript_id ON subtitles(transcript_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subtitles_status ON subtitles(status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subtitles_created_at ON subtitles(created_at);"
+        )
+
+        # 10. Ensure Phase 5 burned_clips table exists (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS burned_clips (
+                id TEXT PRIMARY KEY,
+                source_clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                source_variant_id TEXT REFERENCES clip_variants(id) ON DELETE SET NULL,
+                subtitle_id TEXT NOT NULL REFERENCES subtitles(id) ON DELETE CASCADE,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                style_preset TEXT NOT NULL CHECK (style_preset IN ('classic', 'bold_shorts', 'minimal', 'custom')),
+                style_config TEXT,
+                output_filename TEXT,
+                width INTEGER,
+                height INTEGER,
+                file_size INTEGER,
+                duration_seconds REAL,
+                status TEXT NOT NULL DEFAULT 'PENDING'
+                    CHECK (status IN ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED')),
+                error_message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_burned_clips_source_clip_id ON burned_clips(source_clip_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_burned_clips_subtitle_id ON burned_clips(subtitle_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_burned_clips_status ON burned_clips(status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_burned_clips_created_at ON burned_clips(created_at);"
+        )
+
+        # 11. Ensure Phase 5 render_jobs and render_job_items tables exist (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS render_jobs (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued', 'processing', 'completed', 'partially_completed', 'failed', 'cancelled')),
+                total_clips INTEGER NOT NULL CHECK (total_clips >= 0),
+                completed_clips INTEGER NOT NULL DEFAULT 0 CHECK (completed_clips >= 0),
+                failed_clips INTEGER NOT NULL DEFAULT 0 CHECK (failed_clips >= 0),
+                progress_percentage REAL NOT NULL DEFAULT 0.0
+                    CHECK (progress_percentage >= 0.0 AND progress_percentage <= 100.0),
+                current_stage TEXT NOT NULL DEFAULT 'queued',
+                request_config TEXT NOT NULL,
+                export_zip_filename TEXT,
+                export_zip_size INTEGER,
+                error_summary TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS render_job_items (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL REFERENCES render_jobs(id) ON DELETE CASCADE,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                candidate_id TEXT NOT NULL,
+                item_index INTEGER NOT NULL CHECK (item_index >= 0),
+                start_time REAL NOT NULL CHECK (start_time >= 0.0),
+                end_time REAL NOT NULL CHECK (end_time > start_time),
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued', 'processing', 'completed', 'failed', 'cancelled')),
+                current_stage TEXT NOT NULL DEFAULT 'queued',
+                extracted_clip_id TEXT REFERENCES clips(id) ON DELETE SET NULL,
+                variant_id TEXT REFERENCES clip_variants(id) ON DELETE SET NULL,
+                subtitle_id TEXT REFERENCES subtitles(id) ON DELETE SET NULL,
+                burned_clip_id TEXT REFERENCES burned_clips(id) ON DELETE SET NULL,
+                final_output_filename TEXT,
+                final_file_size INTEGER,
+                final_duration_seconds REAL,
+                error_message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (job_id, candidate_id)
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_render_jobs_video_id ON render_jobs(video_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_render_jobs_status ON render_jobs(status);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_render_jobs_created_at ON render_jobs(created_at);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_render_job_items_job_id ON render_job_items(job_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_render_job_items_status ON render_job_items(status);"
+        )
+
+        # 12. Ensure Phase 6 clip_contents table exists (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clip_contents (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                candidate_id TEXT,
+                version_number INTEGER NOT NULL DEFAULT 1 CHECK (version_number >= 1),
+                target_platform TEXT NOT NULL
+                    CHECK (target_platform IN ('instagram_reels', 'youtube_shorts', 'tiktok')),
+                language TEXT NOT NULL DEFAULT 'en',
+                generation_method TEXT NOT NULL
+                    CHECK (generation_method IN ('deterministic_template', 'local_llm')),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'completed', 'failed')),
+                title TEXT,
+                hook TEXT,
+                is_hook_spoken INTEGER NOT NULL DEFAULT 0,
+                caption TEXT,
+                description TEXT,
+                hashtags TEXT NOT NULL DEFAULT '[]',
+                error_message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (clip_id, target_platform, version_number)
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_contents_video_id ON clip_contents(video_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_contents_clip_id ON clip_contents(clip_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_contents_platform ON clip_contents(target_platform);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clip_contents_status ON clip_contents(status);"
+        )
+
+        # 13. Ensure Phase 6.5 platform_content_packages table exists (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS platform_content_packages (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+                source_content_id TEXT NOT NULL REFERENCES clip_contents(id) ON DELETE CASCADE,
+                source_content_version INTEGER NOT NULL CHECK (source_content_version >= 1),
+                target_platform TEXT NOT NULL
+                    CHECK (target_platform IN ('instagram_reels', 'youtube_shorts', 'tiktok')),
+                package_version INTEGER NOT NULL DEFAULT 1 CHECK (package_version >= 1),
+                selected_title TEXT,
+                selected_hook TEXT,
+                hook_type TEXT,
+                formatted_caption TEXT,
+                formatted_description TEXT,
+                hashtags TEXT NOT NULL DEFAULT '[]',
+                combined_text TEXT NOT NULL,
+                validation_status TEXT NOT NULL DEFAULT 'valid'
+                    CHECK (validation_status IN ('valid', 'invalid')),
+                validation_warnings TEXT NOT NULL DEFAULT '[]',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (clip_id, target_platform, package_version)
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_platform_packages_clip_id ON platform_content_packages(clip_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_platform_packages_source_id ON platform_content_packages(source_content_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_platform_packages_platform ON platform_content_packages(target_platform);"
+        )
+
+        # Safe idempotent migration for Phase 6.2 title & hook variation metadata
+        cursor.execute("PRAGMA table_info(clip_contents);")
+        existing_cc_cols = {row["name"] for row in cursor.fetchall()}
+        cc_migrations = [
+            ("title_style", "TEXT"),
+            ("title_variations", "TEXT NOT NULL DEFAULT '[]'"),
+            ("hook_type", "TEXT"),
+            ("hook_source_start", "REAL"),
+            ("hook_source_end", "REAL"),
+            ("hook_variations", "TEXT NOT NULL DEFAULT '[]'"),
+            ("caption_style", "TEXT"),
+            ("caption_variations", "TEXT NOT NULL DEFAULT '[]'"),
+            ("description_style", "TEXT"),
+            ("description_variations", "TEXT NOT NULL DEFAULT '[]'"),
+            ("hashtag_items", "TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        for col_name, col_type in cc_migrations:
+            if col_name not in existing_cc_cols:
+                cursor.execute(f"ALTER TABLE clip_contents ADD COLUMN {col_name} {col_type};")
+
 
 def insert_video(
     video_id: str,
@@ -830,3 +1178,1019 @@ def delete_clip_by_id(clip_id: str) -> bool:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM clips WHERE id = ?;", (clip_id,))
         return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Vertical Clip Variants Persistence Helpers
+# ---------------------------------------------------------------------------
+
+def create_clip_variant_record(
+    variant_id: str,
+    source_clip_id: str,
+    video_id: str,
+    conversion_mode: str,
+    width: int,
+    height: int,
+    status: str = "PENDING",
+    requested_mode: Optional[str] = None,
+    actual_mode: Optional[str] = None,
+    detection_method: Optional[str] = None,
+    sampled_frames: Optional[int] = None,
+    successful_detections: Optional[int] = None,
+    fallback_occurred: bool = False,
+    fallback_reason: Optional[str] = None,
+    tracking_metadata: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Insert a new vertical clip variant record into SQLite."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM clips WHERE id = ?;", (source_clip_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Source clip '{source_clip_id}' does not exist.")
+
+        cursor.execute(
+            """
+            INSERT INTO clip_variants (
+                id, source_clip_id, video_id, conversion_mode,
+                requested_mode, actual_mode, detection_method,
+                sampled_frames, successful_detections,
+                fallback_occurred, fallback_reason, tracking_metadata,
+                width, height, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                variant_id,
+                source_clip_id,
+                video_id,
+                conversion_mode,
+                requested_mode or conversion_mode,
+                actual_mode or conversion_mode,
+                detection_method,
+                sampled_frames,
+                successful_detections,
+                1 if fallback_occurred else 0,
+                fallback_reason,
+                tracking_metadata,
+                width,
+                height,
+                status,
+            ),
+        )
+        cursor.execute("SELECT * FROM clip_variants WHERE id = ?;", (variant_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def update_clip_variant_record(
+    variant_id: str,
+    *,
+    status: str,
+    output_filename: Optional[str] = None,
+    file_size: Optional[int] = None,
+    duration_seconds: Optional[float] = None,
+    error_message: Optional[str] = None,
+    actual_mode: Optional[str] = None,
+    detection_method: Optional[str] = None,
+    sampled_frames: Optional[int] = None,
+    successful_detections: Optional[int] = None,
+    fallback_occurred: Optional[bool] = None,
+    fallback_reason: Optional[str] = None,
+    tracking_metadata: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update a clip variant record's status, output metadata, or error details."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        fallback_int = (1 if fallback_occurred else 0) if fallback_occurred is not None else None
+        cursor.execute(
+            """
+            UPDATE clip_variants SET
+                status = ?,
+                output_filename = COALESCE(?, output_filename),
+                file_size = COALESCE(?, file_size),
+                duration_seconds = COALESCE(?, duration_seconds),
+                error_message = ?,
+                actual_mode = COALESCE(?, actual_mode),
+                detection_method = COALESCE(?, detection_method),
+                sampled_frames = COALESCE(?, sampled_frames),
+                successful_detections = COALESCE(?, successful_detections),
+                fallback_occurred = COALESCE(?, fallback_occurred),
+                fallback_reason = COALESCE(?, fallback_reason),
+                tracking_metadata = COALESCE(?, tracking_metadata),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (
+                status,
+                output_filename,
+                file_size,
+                duration_seconds,
+                error_message,
+                actual_mode,
+                detection_method,
+                sampled_frames,
+                successful_detections,
+                fallback_int,
+                fallback_reason,
+                tracking_metadata,
+                variant_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM clip_variants WHERE id = ?;", (variant_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_clip_variant_by_id(variant_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a clip variant record by its unique variant ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clip_variants WHERE id = ?;", (variant_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_clip_variants_by_clip_id(source_clip_id: str) -> List[Dict[str, Any]]:
+    """Retrieve all vertical variant records associated with a source clip ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM clip_variants
+            WHERE source_clip_id = ?
+            ORDER BY created_at ASC;
+            """,
+            (source_clip_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def delete_clip_variant_by_id(variant_id: str) -> bool:
+    """Delete a clip variant record by its unique ID. Returns True if deleted."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM clip_variants WHERE id = ?;", (variant_id,))
+        return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Subtitles Persistence Helpers
+# ---------------------------------------------------------------------------
+
+def create_subtitle_record(
+    subtitle_id: str,
+    clip_id: str,
+    transcript_id: Optional[str],
+    subtitle_format: str,
+    status: str = "PENDING",
+) -> Dict[str, Any]:
+    """Insert a new subtitle generation record into SQLite."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM clips WHERE id = ?;", (clip_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Clip '{clip_id}' does not exist.")
+
+        cursor.execute(
+            """
+            INSERT INTO subtitles (
+                id, clip_id, transcript_id, subtitle_format, status
+            )
+            VALUES (?, ?, ?, ?, ?);
+            """,
+            (subtitle_id, clip_id, transcript_id, subtitle_format, status),
+        )
+        cursor.execute("SELECT * FROM subtitles WHERE id = ?;", (subtitle_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def update_subtitle_record(
+    subtitle_id: str,
+    *,
+    status: str,
+    stored_filename: Optional[str] = None,
+    cue_count: Optional[int] = None,
+    file_size: Optional[int] = None,
+    error_message: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update a subtitle record's status, file metadata, or error message."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE subtitles SET
+                status = ?,
+                stored_filename = COALESCE(?, stored_filename),
+                cue_count = COALESCE(?, cue_count),
+                file_size = COALESCE(?, file_size),
+                error_message = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (
+                status,
+                stored_filename,
+                cue_count,
+                file_size,
+                error_message,
+                subtitle_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM subtitles WHERE id = ?;", (subtitle_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_subtitle_by_id(subtitle_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a subtitle record by its unique ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM subtitles WHERE id = ?;", (subtitle_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_subtitles_by_clip_id(clip_id: str) -> List[Dict[str, Any]]:
+    """Retrieve all subtitle records associated with a clip ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM subtitles
+            WHERE clip_id = ?
+            ORDER BY created_at ASC;
+            """,
+            (clip_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def delete_subtitle_by_id(subtitle_id: str) -> bool:
+    """Delete a subtitle record by its unique ID. Returns True if deleted."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM subtitles WHERE id = ?;", (subtitle_id,))
+        return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Burned Subtitle Clips Persistence Helpers
+# ---------------------------------------------------------------------------
+
+def create_burned_clip_record(
+    burned_id: str,
+    source_clip_id: str,
+    subtitle_id: str,
+    video_id: str,
+    style_preset: str,
+    style_config: Optional[str] = None,
+    source_variant_id: Optional[str] = None,
+    status: str = "PENDING",
+) -> Dict[str, Any]:
+    """Insert a new subtitle-burned clip record into SQLite."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM clips WHERE id = ?;", (source_clip_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Source clip '{source_clip_id}' does not exist.")
+
+        cursor.execute(
+            """
+            INSERT INTO burned_clips (
+                id, source_clip_id, source_variant_id, subtitle_id, video_id,
+                style_preset, style_config, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                burned_id,
+                source_clip_id,
+                source_variant_id,
+                subtitle_id,
+                video_id,
+                style_preset,
+                style_config,
+                status,
+            ),
+        )
+        cursor.execute("SELECT * FROM burned_clips WHERE id = ?;", (burned_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def update_burned_clip_record(
+    burned_id: str,
+    *,
+    status: str,
+    output_filename: Optional[str] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    file_size: Optional[int] = None,
+    duration_seconds: Optional[float] = None,
+    error_message: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update a burned clip record's status, output metadata, or error message."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE burned_clips SET
+                status = ?,
+                output_filename = COALESCE(?, output_filename),
+                width = COALESCE(?, width),
+                height = COALESCE(?, height),
+                file_size = COALESCE(?, file_size),
+                duration_seconds = COALESCE(?, duration_seconds),
+                error_message = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (
+                status,
+                output_filename,
+                width,
+                height,
+                file_size,
+                duration_seconds,
+                error_message,
+                burned_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM burned_clips WHERE id = ?;", (burned_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_burned_clip_by_id(burned_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a burned clip record by its unique ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM burned_clips WHERE id = ?;", (burned_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_burned_clips_by_clip_id(source_clip_id: str) -> List[Dict[str, Any]]:
+    """Retrieve all burned clip records associated with a source clip ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM burned_clips
+            WHERE source_clip_id = ?
+            ORDER BY created_at ASC;
+            """,
+            (source_clip_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def delete_burned_clip_by_id(burned_id: str) -> bool:
+    """Delete a burned clip record by its unique ID. Returns True if deleted."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM burned_clips WHERE id = ?;", (burned_id,))
+        return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Batch Render Jobs Persistence Helpers
+# ---------------------------------------------------------------------------
+
+def create_render_job(
+    job_id: str,
+    video_id: str,
+    items: List[Dict[str, Any]],
+    request_config_json: str,
+) -> Dict[str, Any]:
+    """Atomically create a batch render job and all its clip items."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+
+        cursor.execute(
+            """
+            INSERT INTO render_jobs (
+                id, video_id, status, total_clips, completed_clips, failed_clips,
+                progress_percentage, current_stage, request_config
+            )
+            VALUES (?, ?, 'queued', ?, 0, 0, 0.0, 'queued', ?);
+            """,
+            (job_id, video_id, len(items), request_config_json),
+        )
+
+        for idx, item in enumerate(items):
+            cursor.execute(
+                """
+                INSERT INTO render_job_items (
+                    id, job_id, video_id, candidate_id, item_index,
+                    start_time, end_time, status, current_stage
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued');
+                """,
+                (
+                    item["id"],
+                    job_id,
+                    video_id,
+                    item["candidate_id"],
+                    idx,
+                    float(item["start_time"]),
+                    float(item["end_time"]),
+                ),
+            )
+
+        cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def get_render_job(job_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a batch render job by ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_render_job_items(job_id: str) -> List[Dict[str, Any]]:
+    """Retrieve all clip items for a batch render job in deterministic order."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM render_job_items
+            WHERE job_id = ?
+            ORDER BY item_index ASC;
+            """,
+            (job_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def count_active_render_jobs() -> int:
+    """Count active ('queued' or 'processing') batch render jobs."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM render_jobs WHERE status IN ('queued', 'processing');"
+        )
+        return int(cursor.fetchone()[0])
+
+
+def find_active_matching_render_job(
+    video_id: str,
+    request_config_json: str,
+    candidate_intervals: List[Tuple[str, float, float]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Return an existing active ('queued' or 'processing') render job if one
+    already exists for the exact same video, config, and candidate intervals.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM render_jobs
+            WHERE video_id = ? AND request_config = ? AND status IN ('queued', 'processing')
+            ORDER BY created_at DESC;
+            """,
+            (video_id, request_config_json),
+        )
+        for row in cursor.fetchall():
+            cursor.execute(
+                """
+                SELECT candidate_id, start_time, end_time FROM render_job_items
+                WHERE job_id = ? ORDER BY item_index ASC;
+                """,
+                (row["id"],),
+            )
+            existing_intervals = [
+                (r["candidate_id"], float(r["start_time"]), float(r["end_time"]))
+                for r in cursor.fetchall()
+            ]
+            if existing_intervals == candidate_intervals:
+                return dict(row)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: Clip Content Generation Persistence Helpers
+# ---------------------------------------------------------------------------
+
+def create_clip_content_record(
+    content_id: str,
+    video_id: str,
+    clip_id: str,
+    target_platform: str,
+    language: str,
+    generation_method: str,
+    *,
+    candidate_id: Optional[str] = None,
+    status: str = "pending",
+    title: Optional[str] = None,
+    title_style: Optional[str] = None,
+    title_variations_json: str = "[]",
+    hook: Optional[str] = None,
+    is_hook_spoken: bool = False,
+    hook_type: Optional[str] = None,
+    hook_source_start: Optional[float] = None,
+    hook_source_end: Optional[float] = None,
+    hook_variations_json: str = "[]",
+    caption: Optional[str] = None,
+    caption_style: Optional[str] = None,
+    caption_variations_json: str = "[]",
+    description: Optional[str] = None,
+    description_style: Optional[str] = None,
+    description_variations_json: str = "[]",
+    hashtags_json: str = "[]",
+    hashtag_items_json: str = "[]",
+    error_message: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Insert a new versioned content record for a rendered clip without
+    overwriting previous versions.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+        cursor.execute("SELECT id FROM clips WHERE id = ?;", (clip_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Clip '{clip_id}' does not exist.")
+
+        cursor.execute(
+            """
+            SELECT COALESCE(MAX(version_number), 0) + 1 AS next_ver
+            FROM clip_contents
+            WHERE clip_id = ? AND target_platform = ?;
+            """,
+            (clip_id, target_platform),
+        )
+        next_ver = int(cursor.fetchone()["next_ver"])
+
+        cursor.execute(
+            """
+            INSERT INTO clip_contents (
+                id, video_id, clip_id, candidate_id, version_number,
+                target_platform, language, generation_method, status,
+                title, title_style, title_variations,
+                hook, is_hook_spoken, hook_type, hook_source_start, hook_source_end, hook_variations,
+                caption, caption_style, caption_variations,
+                description, description_style, description_variations,
+                hashtags, hashtag_items, error_message
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                content_id,
+                video_id,
+                clip_id,
+                candidate_id,
+                next_ver,
+                target_platform,
+                language,
+                generation_method,
+                status,
+                title,
+                title_style,
+                title_variations_json,
+                hook,
+                1 if is_hook_spoken else 0,
+                hook_type,
+                hook_source_start,
+                hook_source_end,
+                hook_variations_json,
+                caption,
+                caption_style,
+                caption_variations_json,
+                description,
+                description_style,
+                description_variations_json,
+                hashtags_json,
+                hashtag_items_json,
+                error_message,
+            ),
+        )
+        cursor.execute("SELECT * FROM clip_contents WHERE id = ?;", (content_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def get_clip_content_by_id(content_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a clip content record by its unique content ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clip_contents WHERE id = ?;", (content_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_clip_contents_by_clip_id(
+    clip_id: str,
+    target_platform: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieve all content versions for a clip, optionally filtered by platform."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        if target_platform is not None:
+            cursor.execute(
+                """
+                SELECT * FROM clip_contents
+                WHERE clip_id = ? AND target_platform = ?
+                ORDER BY version_number ASC;
+                """,
+                (clip_id, target_platform),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT * FROM clip_contents
+                WHERE clip_id = ?
+                ORDER BY target_platform ASC, version_number ASC;
+                """,
+                (clip_id,),
+            )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def delete_clip_content_by_id(content_id: str) -> bool:
+    """Delete a clip content record by ID. Returns True if deleted."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM clip_contents WHERE id = ?;", (content_id,))
+        return cursor.rowcount > 0
+
+
+def update_clip_content_selection(
+    content_id: str,
+    *,
+    title: Optional[str] = None,
+    title_style: Optional[str] = None,
+    hook: Optional[str] = None,
+    is_hook_spoken: Optional[bool] = None,
+    hook_type: Optional[str] = None,
+    hook_source_start: Optional[float] = None,
+    hook_source_end: Optional[float] = None,
+    caption: Optional[str] = None,
+    caption_style: Optional[str] = None,
+    description: Optional[str] = None,
+    description_style: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Update ONLY the preferred title, hook, caption, and description fields on an
+    existing `clip_contents` row, preserving all stored variation lists.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        spoken_int = (1 if is_hook_spoken else 0) if is_hook_spoken is not None else None
+        cursor.execute(
+            """
+            UPDATE clip_contents SET
+                title = COALESCE(?, title),
+                title_style = COALESCE(?, title_style),
+                hook = COALESCE(?, hook),
+                is_hook_spoken = COALESCE(?, is_hook_spoken),
+                hook_type = COALESCE(?, hook_type),
+                hook_source_start = CASE WHEN ? IS NOT NULL THEN ? ELSE hook_source_start END,
+                hook_source_end = CASE WHEN ? IS NOT NULL THEN ? ELSE hook_source_end END,
+                caption = COALESCE(?, caption),
+                caption_style = COALESCE(?, caption_style),
+                description = COALESCE(?, description),
+                description_style = COALESCE(?, description_style),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (
+                title,
+                title_style,
+                hook,
+                spoken_int,
+                hook_type,
+                hook_type,
+                hook_source_start,
+                hook_type,
+                hook_source_end,
+                caption,
+                caption_style,
+                description,
+                description_style,
+                content_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM clip_contents WHERE id = ?;", (content_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Phase 6.5: Platform Content Packages Persistence Helpers
+# ---------------------------------------------------------------------------
+
+def create_platform_package_record(
+    package_id: str,
+    video_id: str,
+    clip_id: str,
+    source_content_id: str,
+    source_content_version: int,
+    target_platform: str,
+    *,
+    selected_title: str = "",
+    selected_hook: str = "",
+    hook_type: Optional[str] = None,
+    formatted_caption: str = "",
+    formatted_description: str = "",
+    hashtags_json: str = "[]",
+    combined_text: str = "",
+    validation_status: str = "valid",
+    validation_warnings_json: str = "[]",
+) -> Dict[str, Any]:
+    """Insert a new versioned platform-formatted content package without overwriting prior versions."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT COALESCE(MAX(package_version), 0) + 1 AS next_ver
+            FROM platform_content_packages
+            WHERE clip_id = ? AND target_platform = ?;
+            """,
+            (clip_id, target_platform),
+        )
+        next_ver = int(cursor.fetchone()["next_ver"])
+
+        cursor.execute(
+            """
+            INSERT INTO platform_content_packages (
+                id, video_id, clip_id, source_content_id, source_content_version,
+                target_platform, package_version, selected_title, selected_hook,
+                hook_type, formatted_caption, formatted_description, hashtags,
+                combined_text, validation_status, validation_warnings
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                package_id,
+                video_id,
+                clip_id,
+                source_content_id,
+                source_content_version,
+                target_platform,
+                next_ver,
+                selected_title,
+                selected_hook,
+                hook_type,
+                formatted_caption,
+                formatted_description,
+                hashtags_json,
+                combined_text,
+                validation_status,
+                validation_warnings_json,
+            ),
+        )
+        cursor.execute("SELECT * FROM platform_content_packages WHERE id = ?;", (package_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
+
+
+def get_platform_package_by_id(package_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a platform content package by ID."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM platform_content_packages WHERE id = ?;", (package_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_platform_packages_by_clip_id(
+    clip_id: str,
+    target_platform: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """List all platform content packages for a clip, optionally filtered by platform."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        if target_platform is not None:
+            cursor.execute(
+                """
+                SELECT * FROM platform_content_packages
+                WHERE clip_id = ? AND target_platform = ?
+                ORDER BY package_version ASC;
+                """,
+                (clip_id, target_platform),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT * FROM platform_content_packages
+                WHERE clip_id = ?
+                ORDER BY target_platform ASC, package_version ASC;
+                """,
+                (clip_id,),
+            )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def list_platform_packages_by_content_id(source_content_id: str) -> List[Dict[str, Any]]:
+    """List all platform content packages derived from a specific content record."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM platform_content_packages
+            WHERE source_content_id = ?
+            ORDER BY target_platform ASC, package_version ASC;
+            """,
+            (source_content_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def update_render_job_state(
+    job_id: str,
+    *,
+    status: Optional[str] = None,
+    completed_clips: Optional[int] = None,
+    failed_clips: Optional[int] = None,
+    progress_percentage: Optional[float] = None,
+    current_stage: Optional[str] = None,
+    error_summary: Optional[str] = None,
+    export_zip_filename: Optional[str] = None,
+    export_zip_size: Optional[int] = None,
+    set_started: bool = False,
+    set_completed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Update batch render job progress, counts, status, or export metadata."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        started_sql = ", started_at = COALESCE(started_at, CURRENT_TIMESTAMP)" if set_started else ""
+        completed_sql = ", completed_at = CURRENT_TIMESTAMP" if set_completed else ""
+        cursor.execute(
+            f"""
+            UPDATE render_jobs SET
+                status = COALESCE(?, status),
+                completed_clips = COALESCE(?, completed_clips),
+                failed_clips = COALESCE(?, failed_clips),
+                progress_percentage = COALESCE(?, progress_percentage),
+                current_stage = COALESCE(?, current_stage),
+                error_summary = COALESCE(?, error_summary),
+                export_zip_filename = COALESCE(?, export_zip_filename),
+                export_zip_size = COALESCE(?, export_zip_size),
+                updated_at = CURRENT_TIMESTAMP
+                {started_sql}
+                {completed_sql}
+            WHERE id = ?;
+            """,
+            (
+                status,
+                completed_clips,
+                failed_clips,
+                progress_percentage,
+                current_stage,
+                error_summary,
+                export_zip_filename,
+                export_zip_size,
+                job_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_render_job_item(
+    item_id: str,
+    *,
+    status: Optional[str] = None,
+    current_stage: Optional[str] = None,
+    extracted_clip_id: Optional[str] = None,
+    variant_id: Optional[str] = None,
+    subtitle_id: Optional[str] = None,
+    burned_clip_id: Optional[str] = None,
+    final_output_filename: Optional[str] = None,
+    final_file_size: Optional[int] = None,
+    final_duration_seconds: Optional[float] = None,
+    error_message: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update an individual clip item inside a batch render job."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE render_job_items SET
+                status = COALESCE(?, status),
+                current_stage = COALESCE(?, current_stage),
+                extracted_clip_id = COALESCE(?, extracted_clip_id),
+                variant_id = COALESCE(?, variant_id),
+                subtitle_id = COALESCE(?, subtitle_id),
+                burned_clip_id = COALESCE(?, burned_clip_id),
+                final_output_filename = COALESCE(?, final_output_filename),
+                final_file_size = COALESCE(?, final_file_size),
+                final_duration_seconds = COALESCE(?, final_duration_seconds),
+                error_message = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (
+                status,
+                current_stage,
+                extracted_clip_id,
+                variant_id,
+                subtitle_id,
+                burned_clip_id,
+                final_output_filename,
+                final_file_size,
+                final_duration_seconds,
+                error_message,
+                item_id,
+            ),
+        )
+        cursor.execute("SELECT * FROM render_job_items WHERE id = ?;", (item_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def cancel_queued_render_job(job_id: str) -> Optional[Dict[str, Any]]:
+    """Atomically cancel a batch render job and its items only if currently 'queued'."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE render_jobs SET
+                status = 'cancelled',
+                current_stage = 'cancelled',
+                completed_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'queued';
+            """,
+            (job_id,),
+        )
+        if cursor.rowcount == 0:
+            return None
+        cursor.execute(
+            """
+            UPDATE render_job_items SET
+                status = 'cancelled',
+                current_stage = 'cancelled',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE job_id = ? AND status = 'queued';
+            """,
+            (job_id,),
+        )
+        cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def requeue_failed_render_job_items(job_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Re-queue ONLY failed items in a 'failed' or 'partially_completed' job,
+    preserving all completed items and their outputs.
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
+        job_row = cursor.fetchone()
+        if job_row is None:
+            return None
+
+        if job_row["status"] not in ("failed", "partially_completed"):
+            return None
+
+        cursor.execute(
+            """
+            UPDATE render_job_items SET
+                status = 'queued',
+                current_stage = 'queued',
+                error_message = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE job_id = ? AND status = 'failed';
+            """,
+            (job_id,),
+        )
+        if cursor.rowcount == 0:
+            return None
+
+        total = max(1, int(job_row["total_clips"]))
+        completed = int(job_row["completed_clips"])
+        progress = round((completed / total) * 100.0, 2)
+
+        cursor.execute(
+            """
+            UPDATE render_jobs SET
+                status = 'queued',
+                failed_clips = 0,
+                progress_percentage = ?,
+                current_stage = 'queued',
+                error_summary = NULL,
+                completed_at = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?;
+            """,
+            (progress, job_id),
+        )
+        cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None

@@ -28,6 +28,16 @@ class Settings(BaseSettings):
         validation_alias="ALLOWED_EXTENSIONS",
         description="List of supported video file extensions (MP4 only for MVP)",
     )
+    cors_allowed_origins: list[str] = Field(
+        default=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:4173",
+            "http://127.0.0.1:4173",
+        ],
+        validation_alias="CORS_ALLOWED_ORIGINS",
+        description="Allowed frontend origins for CORS in local development",
+    )
 
     # Subprocess timeouts
     ffprobe_timeout_seconds: float = Field(
@@ -99,6 +109,242 @@ class Settings(BaseSettings):
         ge=0,
         validation_alias="CLIP_EXTRACTION_MIN_FREE_DISK_MB",
         description="Minimum free disk space in MB required before starting clip extraction",
+    )
+
+    # Vertical 9:16 Conversion Configuration (Phase 5, Task 5.3)
+    vertical_output_width: int = Field(
+        default=720,
+        gt=0,
+        validation_alias="VERTICAL_OUTPUT_WIDTH",
+        description="Default output width in pixels for 9:16 vertical conversion (must be even)",
+    )
+    vertical_output_height: int = Field(
+        default=1280,
+        gt=0,
+        validation_alias="VERTICAL_OUTPUT_HEIGHT",
+        description="Default output height in pixels for 9:16 vertical conversion (must be even)",
+    )
+    vertical_default_mode: str = Field(
+        default="fit",
+        validation_alias="VERTICAL_DEFAULT_MODE",
+        description="Default vertical conversion mode ('fit' or 'center_crop')",
+    )
+    vertical_fit_pad_color: str = Field(
+        default="black",
+        validation_alias="VERTICAL_FIT_PAD_COLOR",
+        description="Background padding color for vertical fit mode (e.g. 'black', '#0A0A0A')",
+    )
+    vertical_duration_tolerance_seconds: float = Field(
+        default=1.0,
+        gt=0.0,
+        validation_alias="VERTICAL_DURATION_TOLERANCE_SECONDS",
+        description="Maximum allowed duration difference in seconds after vertical conversion",
+    )
+
+    # Smart Cropping & Subject Framing Configuration (Phase 5, Task 5.4)
+    smart_crop_sample_interval_seconds: float = Field(
+        default=0.5,
+        gt=0.0,
+        validation_alias="SMART_CROP_SAMPLE_INTERVAL_SECONDS",
+        description="Interval in seconds between sampled frames for subject detection",
+    )
+    smart_crop_max_sampled_frames: int = Field(
+        default=120,
+        ge=1,
+        validation_alias="SMART_CROP_MAX_SAMPLED_FRAMES",
+        description="Maximum number of frames sampled per clip during smart crop analysis",
+    )
+    smart_crop_smoothing_alpha: float = Field(
+        default=0.3,
+        gt=0.0,
+        le=1.0,
+        validation_alias="SMART_CROP_SMOOTHING_ALPHA",
+        description="Exponential moving average smoothing factor for crop window movement",
+    )
+    smart_crop_max_step_pixels: float = Field(
+        default=40.0,
+        ge=0.0,
+        validation_alias="SMART_CROP_MAX_STEP_PIXELS",
+        description="Maximum allowed crop window displacement in pixels per sample interval",
+    )
+    smart_crop_min_detection_ratio: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        validation_alias="SMART_CROP_MIN_DETECTION_RATIO",
+        description="Minimum fraction of sampled frames requiring a subject detection before fallback",
+    )
+
+    # Subtitle Generation & Synchronization Configuration (Phase 5, Task 5.5)
+    subtitle_default_format: str = Field(
+        default="srt",
+        validation_alias="SUBTITLE_DEFAULT_FORMAT",
+        description="Default subtitle output format ('srt' or 'vtt')",
+    )
+    subtitle_max_chars_per_line: int = Field(
+        default=38,
+        ge=10,
+        validation_alias="SUBTITLE_MAX_CHARS_PER_LINE",
+        description="Maximum characters per subtitle line",
+    )
+    subtitle_max_lines_per_cue: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        validation_alias="SUBTITLE_MAX_LINES_PER_CUE",
+        description="Maximum lines per subtitle cue",
+    )
+    subtitle_min_cue_duration_seconds: float = Field(
+        default=0.4,
+        gt=0.0,
+        validation_alias="SUBTITLE_MIN_CUE_DURATION_SECONDS",
+        description="Minimum duration in seconds for a subtitle cue",
+    )
+    subtitle_max_cue_duration_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        validation_alias="SUBTITLE_MAX_CUE_DURATION_SECONDS",
+        description="Maximum duration in seconds for a single subtitle cue before splitting",
+    )
+
+    # Subtitle Styling & Burning Configuration (Phase 5, Task 5.6)
+    subtitle_burn_default_preset: str = Field(
+        default="classic",
+        validation_alias="SUBTITLE_BURN_DEFAULT_PRESET",
+        description="Default subtitle burning preset ('classic', 'bold_shorts', 'minimal', 'custom')",
+    )
+    subtitle_burn_font_family: str = Field(
+        default="Arial",
+        validation_alias="SUBTITLE_BURN_FONT_FAMILY",
+        description="Default font family for burned-in subtitles",
+    )
+    subtitle_burn_margin_v: int = Field(
+        default=140,
+        ge=20,
+        le=500,
+        validation_alias="SUBTITLE_BURN_MARGIN_V",
+        description="Default bottom safe-area vertical margin for 720x1280 burned subtitles",
+    )
+    subtitle_burn_margin_h: int = Field(
+        default=48,
+        ge=10,
+        le=200,
+        validation_alias="SUBTITLE_BURN_MARGIN_H",
+        description="Default left/right horizontal safe-area margin for 720x1280 burned subtitles",
+    )
+
+    # Batch Rendering Worker Configuration (Phase 5, Task 5.7)
+    rendering_worker_concurrency: int = Field(
+        default=1,
+        ge=1,
+        le=2,
+        validation_alias="RENDERING_WORKER_CONCURRENCY",
+        description="Maximum concurrent local batch rendering worker threads (default: 1)",
+    )
+    rendering_max_queued_jobs: int = Field(
+        default=5,
+        ge=1,
+        validation_alias="RENDERING_MAX_QUEUED_JOBS",
+        description="Maximum number of active/queued batch rendering jobs allowed in local queue",
+    )
+
+    # AI Content Generation Configuration (Phase 6, Task 6.1)
+    content_default_language: str = Field(
+        default="en",
+        validation_alias="CONTENT_DEFAULT_LANGUAGE",
+        description="Default ISO language code for generated social media content",
+    )
+    content_supported_platforms: list[str] = Field(
+        default=["instagram_reels", "youtube_shorts", "tiktok"],
+        validation_alias="CONTENT_SUPPORTED_PLATFORMS",
+        description="Supported target short-form social media platforms",
+    )
+    content_max_title_length: int = Field(
+        default=100,
+        ge=10,
+        le=300,
+        validation_alias="CONTENT_MAX_TITLE_LENGTH",
+        description="Maximum character length for generated clip titles",
+    )
+    content_max_caption_length: int = Field(
+        default=2200,
+        ge=50,
+        le=5000,
+        validation_alias="CONTENT_MAX_CAPTION_LENGTH",
+        description="Maximum character length for generated captions",
+    )
+    content_max_description_length: int = Field(
+        default=5000,
+        ge=50,
+        le=10000,
+        validation_alias="CONTENT_MAX_DESCRIPTION_LENGTH",
+        description="Maximum character length for generated descriptions",
+    )
+    content_max_hashtag_count: int = Field(
+        default=10,
+        ge=1,
+        le=30,
+        validation_alias="CONTENT_MAX_HASHTAG_COUNT",
+        description="Maximum number of hashtags generated per clip",
+    )
+    content_target_hashtag_count: int = Field(
+        default=10,
+        ge=1,
+        le=30,
+        validation_alias="CONTENT_TARGET_HASHTAG_COUNT",
+        description="Target number of hashtags when sufficient keywords exist (8-12 recommended)",
+    )
+    content_default_generation_method: str = Field(
+        default="deterministic_template",
+        validation_alias="CONTENT_DEFAULT_GENERATION_METHOD",
+        description="Default content generation strategy ('deterministic_template' or 'local_llm')",
+    )
+
+    # Platform-Specific Formatting Limits (Phase 6, Task 6.5)
+    platform_instagram_max_caption_length: int = Field(
+        default=2200,
+        ge=50,
+        validation_alias="PLATFORM_INSTAGRAM_MAX_CAPTION_LENGTH",
+        description="Maximum caption length for Instagram Reels packages",
+    )
+    platform_instagram_max_hashtags: int = Field(
+        default=10,
+        ge=1,
+        le=30,
+        validation_alias="PLATFORM_INSTAGRAM_MAX_HASHTAGS",
+        description="Maximum hashtags for Instagram Reels packages",
+    )
+    platform_youtube_max_title_length: int = Field(
+        default=100,
+        ge=10,
+        validation_alias="PLATFORM_YOUTUBE_MAX_TITLE_LENGTH",
+        description="Maximum title length for YouTube Shorts packages",
+    )
+    platform_youtube_max_description_length: int = Field(
+        default=5000,
+        ge=50,
+        validation_alias="PLATFORM_YOUTUBE_MAX_DESCRIPTION_LENGTH",
+        description="Maximum description length for YouTube Shorts packages",
+    )
+    platform_youtube_max_hashtags: int = Field(
+        default=5,
+        ge=1,
+        le=30,
+        validation_alias="PLATFORM_YOUTUBE_MAX_HASHTAGS",
+        description="Maximum hashtags for YouTube Shorts packages",
+    )
+    platform_tiktok_max_caption_length: int = Field(
+        default=2200,
+        ge=50,
+        validation_alias="PLATFORM_TIKTOK_MAX_CAPTION_LENGTH",
+        description="Maximum caption length for TikTok packages",
+    )
+    platform_tiktok_max_hashtags: int = Field(
+        default=8,
+        ge=1,
+        le=30,
+        validation_alias="PLATFORM_TIKTOK_MAX_HASHTAGS",
+        description="Maximum hashtags for TikTok packages",
     )
 
     # YouTube Ingestion Configuration
@@ -270,6 +516,10 @@ class Settings(BaseSettings):
         return self.storage_dir / "rendered"
 
     @property
+    def subtitles_dir(self) -> Path:
+        return self.storage_dir / "subtitles"
+
+    @property
     def db_path(self) -> Path:
         return self.storage_dir / "clippora.db"
 
@@ -305,6 +555,7 @@ class Settings(BaseSettings):
             self.temp_dir,
             self.exports_dir,
             self.rendered_dir,
+            self.subtitles_dir,
         ]:
             directory.mkdir(parents=True, exist_ok=True)
 

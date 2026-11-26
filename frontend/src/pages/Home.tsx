@@ -5,6 +5,7 @@ import { Features } from '../components/sections/Features'
 import { HowItWorks } from '../components/sections/HowItWorks'
 import { FAQ } from '../components/sections/FAQ'
 import { Footer } from '../components/layout/Footer'
+import { ClipporaStudioSection } from '../components/studio/ClipporaStudioSection'
 
 export const Home = () => {
   return (
@@ -28,6 +29,9 @@ export const Home = () => {
 
         {/* 6. FAQ */}
         <FAQ />
+
+        {/* 7. Integrated Clippora Studio */}
+        <ClipporaStudioSection />
       </main>
 
       {/* 7. Footer */}

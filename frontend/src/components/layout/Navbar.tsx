@@ -75,7 +75,14 @@ export const Navbar = () => {
             >
               Sign In
             </a>
-            <Button size="small" variant="primary" className="rounded-lg gap-1.5 group">
+            <Button
+              size="small"
+              variant="primary"
+              className="rounded-lg gap-1.5 group"
+              onClick={() =>
+                document.getElementById('clippora-studio')?.scrollIntoView({ behavior: 'smooth' })
+              }
+            >
               <span>Get Started</span>
               <ArrowRight className="w-3.5 h-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
             </Button>
@@ -119,7 +126,10 @@ export const Navbar = () => {
                   size="medium"
                   variant="primary"
                   className="w-full justify-center rounded-lg"
-                  onClick={() => setIsOpen(false)}
+                  onClick={() => {
+                    setIsOpen(false)
+                    document.getElementById('clippora-studio')?.scrollIntoView({ behavior: 'smooth' })
+                  }}
                 >
                   Get Started
                 </Button>
