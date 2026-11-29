@@ -1,3 +1,4 @@
+import json
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, status
@@ -21,6 +22,7 @@ class JobStatusResponse(BaseModel):
     language_requested: Optional[str] = None
     error_message: Optional[str] = None
     transcript_id: Optional[str] = None
+    transcription_progress: Optional[Dict[str, Any]] = None
     created_at: str
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
@@ -36,6 +38,13 @@ class JobCancelResponse(BaseModel):
 
 
 def _format_job_response(job: Dict[str, Any]) -> Dict[str, Any]:
+    chunk_progress = None
+    raw_cp = job.get("chunk_progress_json")
+    if raw_cp:
+        try:
+            chunk_progress = json.loads(raw_cp)
+        except Exception:
+            chunk_progress = None
     return {
         "job_id": job["id"],
         "video_id": job["video_id"],
@@ -45,6 +54,7 @@ def _format_job_response(job: Dict[str, Any]) -> Dict[str, Any]:
         "language_requested": job["language_requested"],
         "error_message": job["error_message"],
         "transcript_id": job["transcript_id"],
+        "transcription_progress": chunk_progress,
         "created_at": str(job["created_at"]),
         "started_at": str(job["started_at"]) if job["started_at"] is not None else None,
         "completed_at": str(job["completed_at"]) if job["completed_at"] is not None else None,

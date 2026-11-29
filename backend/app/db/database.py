@@ -539,6 +539,110 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_platform_packages_platform ON platform_content_packages(target_platform);"
         )
 
+        # 14. Ensure Unified Clipping Jobs table exists (idempotent)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clipping_jobs (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                render_job_id TEXT REFERENCES render_jobs(id) ON DELETE SET NULL,
+                requested_clip_count INTEGER NOT NULL CHECK (requested_clip_count IN (10, 30, 50, 100)),
+                found_clip_count INTEGER,
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued', 'processing', 'completed', 'partially_completed', 'failed', 'cancelled')),
+                current_stage TEXT NOT NULL DEFAULT 'queued',
+                progress_percentage REAL NOT NULL DEFAULT 0.0
+                    CHECK (progress_percentage >= 0.0 AND progress_percentage <= 100.0),
+                status_message TEXT,
+                error_message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clipping_jobs_video_id ON clipping_jobs(video_id);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clipping_jobs_status ON clipping_jobs(status);"
+        )
+        cursor.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_clipping_jobs_active_video
+            ON clipping_jobs(video_id)
+            WHERE status IN ('queued', 'processing');
+            """
+        )
+
+        # Safe idempotent migration for Phase 8.2B chunked transcription progress
+        for tbl in ("transcription_jobs", "clipping_jobs"):
+            cursor.execute(f"PRAGMA table_info({tbl});")
+            cols = {row["name"] for row in cursor.fetchall()}
+            if "chunk_progress_json" not in cols:
+                cursor.execute(f"ALTER TABLE {tbl} ADD COLUMN chunk_progress_json TEXT;")
+            if tbl == "clipping_jobs" and "incremental_progress_json" not in cols:
+                cursor.execute("ALTER TABLE clipping_jobs ADD COLUMN incremental_progress_json TEXT;")
+
+        # Safe idempotent migration to allow 'cancelled' status in legacy clipping_jobs tables
+        cursor.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='clipping_jobs';")
+        cj_ddl_row = cursor.fetchone()
+        if cj_ddl_row and cj_ddl_row["sql"] and "'cancelled'" not in cj_ddl_row["sql"]:
+            cursor.execute("PRAGMA foreign_keys = OFF;")
+            cursor.execute(
+                """
+                CREATE TABLE clipping_jobs_new (
+                    id TEXT PRIMARY KEY,
+                    video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                    render_job_id TEXT REFERENCES render_jobs(id) ON DELETE SET NULL,
+                    requested_clip_count INTEGER NOT NULL CHECK (requested_clip_count IN (10, 30, 50, 100)),
+                    found_clip_count INTEGER,
+                    status TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (status IN ('queued', 'processing', 'completed', 'partially_completed', 'failed', 'cancelled')),
+                    current_stage TEXT NOT NULL DEFAULT 'queued',
+                    progress_percentage REAL NOT NULL DEFAULT 0.0
+                        CHECK (progress_percentage >= 0.0 AND progress_percentage <= 100.0),
+                    status_message TEXT,
+                    error_message TEXT,
+                    chunk_progress_json TEXT,
+                    incremental_progress_json TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    started_at TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO clipping_jobs_new (
+                    id, video_id, render_job_id, requested_clip_count, found_clip_count,
+                    status, current_stage, progress_percentage, status_message, error_message,
+                    chunk_progress_json, incremental_progress_json,
+                    created_at, started_at, completed_at, updated_at
+                )
+                SELECT
+                    id, video_id, render_job_id, requested_clip_count, found_clip_count,
+                    status, current_stage, progress_percentage, status_message, error_message,
+                    chunk_progress_json, incremental_progress_json,
+                    created_at, started_at, completed_at, updated_at
+                FROM clipping_jobs;
+                """
+            )
+            cursor.execute("DROP TABLE clipping_jobs;")
+            cursor.execute("ALTER TABLE clipping_jobs_new RENAME TO clipping_jobs;")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_clipping_jobs_video_id ON clipping_jobs(video_id);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_clipping_jobs_status ON clipping_jobs(status);")
+            cursor.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_clipping_jobs_active_video
+                ON clipping_jobs(video_id)
+                WHERE status IN ('queued', 'processing');
+                """
+            )
+            cursor.execute("PRAGMA foreign_keys = ON;")
+
         # Safe idempotent migration for Phase 6.2 title & hook variation metadata
         cursor.execute("PRAGMA table_info(clip_contents);")
         existing_cc_cols = {row["name"] for row in cursor.fetchall()}
@@ -1008,6 +1112,8 @@ def update_transcription_job_stage(
     current_stage: str,
     error_message: Optional[str] = None,
     transcript_id: Optional[str] = None,
+    chunk_progress_json: Optional[str] = None,
+    incremental_progress_json: Optional[str] = None,
     set_started: bool = False,
     set_completed: bool = False,
 ) -> Optional[Dict[str, Any]]:
@@ -1024,6 +1130,7 @@ def update_transcription_job_stage(
                 current_stage = ?,
                 error_message = ?,
                 transcript_id = COALESCE(?, transcript_id),
+                chunk_progress_json = COALESCE(?, chunk_progress_json),
                 updated_at = CURRENT_TIMESTAMP
                 {started_sql}
                 {completed_sql}
@@ -1035,6 +1142,7 @@ def update_transcription_job_stage(
                 current_stage,
                 error_message,
                 transcript_id,
+                chunk_progress_json,
                 job_id,
             ),
         )
@@ -1607,6 +1715,67 @@ def create_render_job(
         return dict(row) if row else {}
 
 
+def append_render_job_items(
+    job_id: str,
+    video_id: str,
+    items: List[Dict[str, Any]],
+) -> int:
+    """
+    Append new queued items to an existing batch render job without duplicating
+    candidate_ids already present in the job. Returns count of newly inserted items.
+    """
+    if not items:
+        return 0
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT candidate_id, item_index FROM render_job_items WHERE job_id = ?;",
+            (job_id,),
+        )
+        existing_rows = cursor.fetchall()
+        existing_cands = {r["candidate_id"] for r in existing_rows}
+        next_index = (max((int(r["item_index"]) for r in existing_rows), default=-1)) + 1
+
+        inserted = 0
+        for item in items:
+            cid = item["candidate_id"]
+            if cid in existing_cands:
+                continue
+            existing_cands.add(cid)
+            cursor.execute(
+                """
+                INSERT INTO render_job_items (
+                    id, job_id, video_id, candidate_id, item_index,
+                    start_time, end_time, status, current_stage
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued');
+                """,
+                (
+                    item["id"],
+                    job_id,
+                    video_id,
+                    cid,
+                    next_index,
+                    float(item["start_time"]),
+                    float(item["end_time"]),
+                ),
+            )
+            next_index += 1
+            inserted += 1
+
+        if inserted > 0:
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM render_job_items WHERE job_id = ?;",
+                (job_id,),
+            )
+            total = int(cursor.fetchone()["cnt"])
+            cursor.execute(
+                "UPDATE render_jobs SET total_clips = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
+                (total, job_id),
+            )
+        return inserted
+
+
 def get_render_job(job_id: str) -> Optional[Dict[str, Any]]:
     """Retrieve a batch render job by ID."""
     with get_db_connection() as conn:
@@ -1614,6 +1783,203 @@ def get_render_job(job_id: str) -> Optional[Dict[str, Any]]:
         cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Unified Clipping Jobs CRUD Helpers
+# ---------------------------------------------------------------------------
+
+def create_clipping_job(
+    *,
+    job_id: str,
+    video_id: str,
+    requested_clip_count: int,
+) -> tuple[Dict[str, Any], bool]:
+    """
+    Create a unified clipping job or return an existing active job for the video.
+    Returns (job_dict, created_new).
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+
+        cursor.execute(
+            """
+            SELECT * FROM clipping_jobs
+            WHERE video_id = ? AND status IN ('queued', 'processing')
+            ORDER BY created_at DESC LIMIT 1;
+            """,
+            (video_id,),
+        )
+        existing = cursor.fetchone()
+        if existing is not None:
+            return dict(existing), False
+
+        cursor.execute(
+            """
+            INSERT INTO clipping_jobs (
+                id, video_id, requested_clip_count, status, current_stage, progress_percentage
+            )
+            VALUES (?, ?, ?, 'queued', 'queued', 0.0);
+            """,
+            (job_id, video_id, requested_clip_count),
+        )
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row), True
+
+
+def get_clipping_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_clipping_job(
+    job_id: str,
+    *,
+    render_job_id: Optional[str] = None,
+    found_clip_count: Optional[int] = None,
+    status: Optional[str] = None,
+    current_stage: Optional[str] = None,
+    progress_percentage: Optional[float] = None,
+    status_message: Optional[str] = None,
+    clear_status_message: bool = False,
+    error_message: Optional[str] = None,
+    clear_error_message: bool = False,
+    chunk_progress_json: Optional[str] = None,
+    incremental_progress_json: Optional[str] = None,
+    set_started: bool = False,
+    set_completed: bool = False,
+    clear_completed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    updates: List[str] = ["updated_at = CURRENT_TIMESTAMP"]
+    params: List[Any] = []
+
+    if render_job_id is not None:
+        updates.append("render_job_id = ?")
+        params.append(render_job_id)
+    if found_clip_count is not None:
+        updates.append("found_clip_count = ?")
+        params.append(found_clip_count)
+    if status is not None:
+        updates.append("status = ?")
+        params.append(status)
+    if current_stage is not None:
+        updates.append("current_stage = ?")
+        params.append(current_stage)
+    if progress_percentage is not None:
+        updates.append("progress_percentage = ?")
+        params.append(max(0.0, min(100.0, float(progress_percentage))))
+    if status_message is not None:
+        updates.append("status_message = ?")
+        params.append(status_message)
+    elif clear_status_message:
+        updates.append("status_message = NULL")
+    if error_message is not None:
+        updates.append("error_message = ?")
+        params.append(error_message)
+    elif clear_error_message:
+        updates.append("error_message = NULL")
+    if chunk_progress_json is not None:
+        updates.append("chunk_progress_json = ?")
+        params.append(chunk_progress_json)
+    if incremental_progress_json is not None:
+        updates.append("incremental_progress_json = ?")
+        params.append(incremental_progress_json)
+    if set_started:
+        updates.append("started_at = COALESCE(started_at, CURRENT_TIMESTAMP)")
+    if set_completed:
+        updates.append("completed_at = CURRENT_TIMESTAMP")
+    elif clear_completed:
+        updates.append("completed_at = NULL")
+
+    params.append(job_id)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE clipping_jobs SET {', '.join(updates)} WHERE id = ?;",
+            tuple(params),
+        )
+        if cursor.rowcount == 0:
+            return None
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_render_job_item_by_id(item_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM render_job_items WHERE id = ?;", (item_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_video_status(video_id: str, status: str) -> None:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE videos SET status = ? WHERE id = ?;",
+            (status, video_id),
+        )
+
+
+def recover_stale_jobs() -> Dict[str, int]:
+    """
+    Mark any queued/processing jobs left behind by a previous server crash/restart
+    as failed so active-job unique indexes do not block new submissions.
+    """
+    msg = "Job interrupted by server restart. Please retry."
+    counts: Dict[str, int] = {}
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        for table in ("clipping_jobs", "transcription_jobs", "render_jobs"):
+            if table == "clipping_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            elif table == "transcription_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            else:
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_summary = COALESCE(error_summary, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            counts[table] = cursor.rowcount
+    return counts
 
 
 def list_render_job_items(job_id: str) -> List[Dict[str, Any]]:
@@ -2060,6 +2426,203 @@ def update_render_job_state(
         return dict(row) if row else None
 
 
+# ---------------------------------------------------------------------------
+# Unified Clipping Jobs CRUD Helpers
+# ---------------------------------------------------------------------------
+
+def create_clipping_job(
+    *,
+    job_id: str,
+    video_id: str,
+    requested_clip_count: int,
+) -> tuple[Dict[str, Any], bool]:
+    """
+    Create a unified clipping job or return an existing active job for the video.
+    Returns (job_dict, created_new).
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+
+        cursor.execute(
+            """
+            SELECT * FROM clipping_jobs
+            WHERE video_id = ? AND status IN ('queued', 'processing')
+            ORDER BY created_at DESC LIMIT 1;
+            """,
+            (video_id,),
+        )
+        existing = cursor.fetchone()
+        if existing is not None:
+            return dict(existing), False
+
+        cursor.execute(
+            """
+            INSERT INTO clipping_jobs (
+                id, video_id, requested_clip_count, status, current_stage, progress_percentage
+            )
+            VALUES (?, ?, ?, 'queued', 'queued', 0.0);
+            """,
+            (job_id, video_id, requested_clip_count),
+        )
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row), True
+
+
+def get_clipping_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_clipping_job(
+    job_id: str,
+    *,
+    render_job_id: Optional[str] = None,
+    found_clip_count: Optional[int] = None,
+    status: Optional[str] = None,
+    current_stage: Optional[str] = None,
+    progress_percentage: Optional[float] = None,
+    status_message: Optional[str] = None,
+    clear_status_message: bool = False,
+    error_message: Optional[str] = None,
+    clear_error_message: bool = False,
+    chunk_progress_json: Optional[str] = None,
+    incremental_progress_json: Optional[str] = None,
+    set_started: bool = False,
+    set_completed: bool = False,
+    clear_completed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    updates: List[str] = ["updated_at = CURRENT_TIMESTAMP"]
+    params: List[Any] = []
+
+    if render_job_id is not None:
+        updates.append("render_job_id = ?")
+        params.append(render_job_id)
+    if found_clip_count is not None:
+        updates.append("found_clip_count = ?")
+        params.append(found_clip_count)
+    if status is not None:
+        updates.append("status = ?")
+        params.append(status)
+    if current_stage is not None:
+        updates.append("current_stage = ?")
+        params.append(current_stage)
+    if progress_percentage is not None:
+        updates.append("progress_percentage = ?")
+        params.append(max(0.0, min(100.0, float(progress_percentage))))
+    if status_message is not None:
+        updates.append("status_message = ?")
+        params.append(status_message)
+    elif clear_status_message:
+        updates.append("status_message = NULL")
+    if error_message is not None:
+        updates.append("error_message = ?")
+        params.append(error_message)
+    elif clear_error_message:
+        updates.append("error_message = NULL")
+    if chunk_progress_json is not None:
+        updates.append("chunk_progress_json = ?")
+        params.append(chunk_progress_json)
+    if incremental_progress_json is not None:
+        updates.append("incremental_progress_json = ?")
+        params.append(incremental_progress_json)
+    if set_started:
+        updates.append("started_at = COALESCE(started_at, CURRENT_TIMESTAMP)")
+    if set_completed:
+        updates.append("completed_at = CURRENT_TIMESTAMP")
+    elif clear_completed:
+        updates.append("completed_at = NULL")
+
+    params.append(job_id)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE clipping_jobs SET {', '.join(updates)} WHERE id = ?;",
+            tuple(params),
+        )
+        if cursor.rowcount == 0:
+            return None
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_render_job_item_by_id(item_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM render_job_items WHERE id = ?;", (item_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_video_status(video_id: str, status: str) -> None:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE videos SET status = ? WHERE id = ?;",
+            (status, video_id),
+        )
+
+
+def recover_stale_jobs() -> Dict[str, int]:
+    """
+    Mark any queued/processing jobs left behind by a previous server crash/restart
+    as failed so active-job unique indexes do not block new submissions.
+    """
+    msg = "Job interrupted by server restart. Please retry."
+    counts: Dict[str, int] = {}
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        for table in ("clipping_jobs", "transcription_jobs", "render_jobs"):
+            if table == "clipping_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            elif table == "transcription_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            else:
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_summary = COALESCE(error_summary, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            counts[table] = cursor.rowcount
+    return counts
+
+
 def update_render_job_item(
     item_id: str,
     *,
@@ -2144,6 +2707,203 @@ def cancel_queued_render_job(job_id: str) -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
 
 
+# ---------------------------------------------------------------------------
+# Unified Clipping Jobs CRUD Helpers
+# ---------------------------------------------------------------------------
+
+def create_clipping_job(
+    *,
+    job_id: str,
+    video_id: str,
+    requested_clip_count: int,
+) -> tuple[Dict[str, Any], bool]:
+    """
+    Create a unified clipping job or return an existing active job for the video.
+    Returns (job_dict, created_new).
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+
+        cursor.execute(
+            """
+            SELECT * FROM clipping_jobs
+            WHERE video_id = ? AND status IN ('queued', 'processing')
+            ORDER BY created_at DESC LIMIT 1;
+            """,
+            (video_id,),
+        )
+        existing = cursor.fetchone()
+        if existing is not None:
+            return dict(existing), False
+
+        cursor.execute(
+            """
+            INSERT INTO clipping_jobs (
+                id, video_id, requested_clip_count, status, current_stage, progress_percentage
+            )
+            VALUES (?, ?, ?, 'queued', 'queued', 0.0);
+            """,
+            (job_id, video_id, requested_clip_count),
+        )
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row), True
+
+
+def get_clipping_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_clipping_job(
+    job_id: str,
+    *,
+    render_job_id: Optional[str] = None,
+    found_clip_count: Optional[int] = None,
+    status: Optional[str] = None,
+    current_stage: Optional[str] = None,
+    progress_percentage: Optional[float] = None,
+    status_message: Optional[str] = None,
+    clear_status_message: bool = False,
+    error_message: Optional[str] = None,
+    clear_error_message: bool = False,
+    chunk_progress_json: Optional[str] = None,
+    incremental_progress_json: Optional[str] = None,
+    set_started: bool = False,
+    set_completed: bool = False,
+    clear_completed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    updates: List[str] = ["updated_at = CURRENT_TIMESTAMP"]
+    params: List[Any] = []
+
+    if render_job_id is not None:
+        updates.append("render_job_id = ?")
+        params.append(render_job_id)
+    if found_clip_count is not None:
+        updates.append("found_clip_count = ?")
+        params.append(found_clip_count)
+    if status is not None:
+        updates.append("status = ?")
+        params.append(status)
+    if current_stage is not None:
+        updates.append("current_stage = ?")
+        params.append(current_stage)
+    if progress_percentage is not None:
+        updates.append("progress_percentage = ?")
+        params.append(max(0.0, min(100.0, float(progress_percentage))))
+    if status_message is not None:
+        updates.append("status_message = ?")
+        params.append(status_message)
+    elif clear_status_message:
+        updates.append("status_message = NULL")
+    if error_message is not None:
+        updates.append("error_message = ?")
+        params.append(error_message)
+    elif clear_error_message:
+        updates.append("error_message = NULL")
+    if chunk_progress_json is not None:
+        updates.append("chunk_progress_json = ?")
+        params.append(chunk_progress_json)
+    if incremental_progress_json is not None:
+        updates.append("incremental_progress_json = ?")
+        params.append(incremental_progress_json)
+    if set_started:
+        updates.append("started_at = COALESCE(started_at, CURRENT_TIMESTAMP)")
+    if set_completed:
+        updates.append("completed_at = CURRENT_TIMESTAMP")
+    elif clear_completed:
+        updates.append("completed_at = NULL")
+
+    params.append(job_id)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE clipping_jobs SET {', '.join(updates)} WHERE id = ?;",
+            tuple(params),
+        )
+        if cursor.rowcount == 0:
+            return None
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_render_job_item_by_id(item_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM render_job_items WHERE id = ?;", (item_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_video_status(video_id: str, status: str) -> None:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE videos SET status = ? WHERE id = ?;",
+            (status, video_id),
+        )
+
+
+def recover_stale_jobs() -> Dict[str, int]:
+    """
+    Mark any queued/processing jobs left behind by a previous server crash/restart
+    as failed so active-job unique indexes do not block new submissions.
+    """
+    msg = "Job interrupted by server restart. Please retry."
+    counts: Dict[str, int] = {}
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        for table in ("clipping_jobs", "transcription_jobs", "render_jobs"):
+            if table == "clipping_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            elif table == "transcription_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            else:
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_summary = COALESCE(error_summary, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            counts[table] = cursor.rowcount
+    return counts
+
+
 def requeue_failed_render_job_items(job_id: str) -> Optional[Dict[str, Any]]:
     """
     Re-queue ONLY failed items in a 'failed' or 'partially_completed' job,
@@ -2194,3 +2954,200 @@ def requeue_failed_render_job_items(job_id: str) -> Optional[Dict[str, Any]]:
         cursor.execute("SELECT * FROM render_jobs WHERE id = ?;", (job_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Unified Clipping Jobs CRUD Helpers
+# ---------------------------------------------------------------------------
+
+def create_clipping_job(
+    *,
+    job_id: str,
+    video_id: str,
+    requested_clip_count: int,
+) -> tuple[Dict[str, Any], bool]:
+    """
+    Create a unified clipping job or return an existing active job for the video.
+    Returns (job_dict, created_new).
+    """
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM videos WHERE id = ?;", (video_id,))
+        if cursor.fetchone() is None:
+            raise LookupError(f"Video '{video_id}' does not exist.")
+
+        cursor.execute(
+            """
+            SELECT * FROM clipping_jobs
+            WHERE video_id = ? AND status IN ('queued', 'processing')
+            ORDER BY created_at DESC LIMIT 1;
+            """,
+            (video_id,),
+        )
+        existing = cursor.fetchone()
+        if existing is not None:
+            return dict(existing), False
+
+        cursor.execute(
+            """
+            INSERT INTO clipping_jobs (
+                id, video_id, requested_clip_count, status, current_stage, progress_percentage
+            )
+            VALUES (?, ?, ?, 'queued', 'queued', 0.0);
+            """,
+            (job_id, video_id, requested_clip_count),
+        )
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row), True
+
+
+def get_clipping_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_clipping_job(
+    job_id: str,
+    *,
+    render_job_id: Optional[str] = None,
+    found_clip_count: Optional[int] = None,
+    status: Optional[str] = None,
+    current_stage: Optional[str] = None,
+    progress_percentage: Optional[float] = None,
+    status_message: Optional[str] = None,
+    clear_status_message: bool = False,
+    error_message: Optional[str] = None,
+    clear_error_message: bool = False,
+    chunk_progress_json: Optional[str] = None,
+    incremental_progress_json: Optional[str] = None,
+    set_started: bool = False,
+    set_completed: bool = False,
+    clear_completed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    updates: List[str] = ["updated_at = CURRENT_TIMESTAMP"]
+    params: List[Any] = []
+
+    if render_job_id is not None:
+        updates.append("render_job_id = ?")
+        params.append(render_job_id)
+    if found_clip_count is not None:
+        updates.append("found_clip_count = ?")
+        params.append(found_clip_count)
+    if status is not None:
+        updates.append("status = ?")
+        params.append(status)
+    if current_stage is not None:
+        updates.append("current_stage = ?")
+        params.append(current_stage)
+    if progress_percentage is not None:
+        updates.append("progress_percentage = ?")
+        params.append(max(0.0, min(100.0, float(progress_percentage))))
+    if status_message is not None:
+        updates.append("status_message = ?")
+        params.append(status_message)
+    elif clear_status_message:
+        updates.append("status_message = NULL")
+    if error_message is not None:
+        updates.append("error_message = ?")
+        params.append(error_message)
+    elif clear_error_message:
+        updates.append("error_message = NULL")
+    if chunk_progress_json is not None:
+        updates.append("chunk_progress_json = ?")
+        params.append(chunk_progress_json)
+    if incremental_progress_json is not None:
+        updates.append("incremental_progress_json = ?")
+        params.append(incremental_progress_json)
+    if set_started:
+        updates.append("started_at = COALESCE(started_at, CURRENT_TIMESTAMP)")
+    if set_completed:
+        updates.append("completed_at = CURRENT_TIMESTAMP")
+    elif clear_completed:
+        updates.append("completed_at = NULL")
+
+    params.append(job_id)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE clipping_jobs SET {', '.join(updates)} WHERE id = ?;",
+            tuple(params),
+        )
+        if cursor.rowcount == 0:
+            return None
+        cursor.execute("SELECT * FROM clipping_jobs WHERE id = ?;", (job_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_render_job_item_by_id(item_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM render_job_items WHERE id = ?;", (item_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_video_status(video_id: str, status: str) -> None:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE videos SET status = ? WHERE id = ?;",
+            (status, video_id),
+        )
+
+
+def recover_stale_jobs() -> Dict[str, int]:
+    """
+    Mark any queued/processing jobs left behind by a previous server crash/restart
+    as failed so active-job unique indexes do not block new submissions.
+    """
+    msg = "Job interrupted by server restart. Please retry."
+    counts: Dict[str, int] = {}
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        for table in ("clipping_jobs", "transcription_jobs", "render_jobs"):
+            if table == "clipping_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            elif table == "transcription_jobs":
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_message = COALESCE(error_message, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            else:
+                cursor.execute(
+                    f"""
+                    UPDATE {table} SET
+                        status = 'failed',
+                        current_stage = 'failed',
+                        error_summary = COALESCE(error_summary, ?),
+                        completed_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'processing');
+                    """,
+                    (msg,),
+                )
+            counts[table] = cursor.rowcount
+    return counts

@@ -4,6 +4,7 @@ import threading
 from typing import Any, Optional
 
 from app.core.config import settings
+from app.services.transcription.profiles import resolve_transcription_profile
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ class WhisperModelManager:
     """
 
     _instance: Optional["WhisperModelManager"] = None
-    _lock = threading.Lock()
+    _lock = threading.RLock()
 
     def __new__(cls) -> "WhisperModelManager":
         with cls._lock:
@@ -48,6 +49,7 @@ class WhisperModelManager:
                 cls._instance._loaded_model_size = None
                 cls._instance._loaded_device = None
                 cls._instance._loaded_compute_type = None
+                cls._instance._loaded_cpu_threads = None
             return cls._instance
 
     @property
@@ -55,14 +57,32 @@ class WhisperModelManager:
         """Return True if model weights are currently resident in memory."""
         return self._model is not None
 
-    def get_model(self) -> Any:
+    def get_model(
+        self,
+        *,
+        model_size: Optional[str] = None,
+        compute_type: Optional[str] = None,
+        cpu_threads: Optional[int] = None,
+    ) -> Any:
         """
         Lazily load and return the shared WhisperModel instance.
         Thread-safe; reuses the cached instance if already loaded with matching configuration.
         """
-        target_size = settings.whisper_model_size
+        profile = resolve_transcription_profile(
+            settings.transcription_profile,
+            fallback_model_size=settings.whisper_model_size,
+            fallback_compute_type=settings.whisper_compute_type,
+            fallback_beam_size=settings.whisper_beam_size,
+            fallback_best_of=settings.whisper_best_of,
+            fallback_vad_filter=settings.whisper_vad_filter,
+            fallback_condition_on_previous_text=settings.whisper_condition_on_previous_text,
+            fallback_cpu_threads=settings.whisper_cpu_threads,
+            fallback_chunk_concurrency=settings.transcription_chunk_concurrency,
+        )
+        target_size = model_size or profile.model_size
         target_device = settings.whisper_device
-        target_compute_type = settings.whisper_compute_type
+        target_compute_type = compute_type or profile.compute_type
+        target_cpu_threads = cpu_threads if cpu_threads is not None else profile.cpu_threads
 
         with self._model_lock:
             if (
@@ -70,6 +90,7 @@ class WhisperModelManager:
                 and self._loaded_model_size == target_size
                 and self._loaded_device == target_device
                 and self._loaded_compute_type == target_compute_type
+                and self._loaded_cpu_threads == target_cpu_threads
             ):
                 return self._model
 
@@ -91,12 +112,14 @@ class WhisperModelManager:
                     model_size_or_path=target_size,
                     device=target_device,
                     compute_type=target_compute_type,
+                    cpu_threads=target_cpu_threads,
                     download_root=str(settings.storage_dir / "models"),
                 )
                 self._model = model
                 self._loaded_model_size = target_size
                 self._loaded_device = target_device
                 self._loaded_compute_type = target_compute_type
+                self._loaded_cpu_threads = target_cpu_threads
                 logger.info("Faster-Whisper model '%s' loaded successfully.", target_size)
                 return self._model
             except Exception as e:
@@ -118,6 +141,7 @@ class WhisperModelManager:
             self._loaded_model_size = None
             self._loaded_device = None
             self._loaded_compute_type = None
+            self._loaded_cpu_threads = None
             logger.info("Faster-Whisper model unloaded from memory.")
 
 
@@ -127,6 +151,7 @@ _manager_instance: Optional[WhisperModelManager] = None
 def get_whisper_model_manager() -> WhisperModelManager:
     """Access the application-wide WhisperModelManager singleton."""
     global _manager_instance
-    if _manager_instance is None:
-        _manager_instance = WhisperModelManager()
-    return _manager_instance
+    with WhisperModelManager._lock:
+        if _manager_instance is None:
+            _manager_instance = WhisperModelManager()
+        return _manager_instance

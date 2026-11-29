@@ -442,4 +442,15 @@ Phase 1–6 (Foundation, Ingestion, Transcription, Moment Detection, Video Rende
   ```
 - **Test Commands**:
   - Frontend: `cd frontend; npm test; npx tsc -b --force; npm run lint; npm run build`
-  - Backend: `cd backend; .\.venv\Scripts\python.exe -m compileall -q app` and individual test suites in `backend/tests/` (`test_e2e_ingestion.py`, `test_transcription_api.py`, `test_e2e_moment_detection.py`, `test_e2e_rendering_pipeline.py`, `test_e2e_content_generation.py`).
+  - Backend: `cd backend; .\.venv\Scripts\python.exe -m compileall -q app` and individual test suites in `backend/tests/` (`test_unified_clipping_pipeline.py`, `test_e2e_ingestion.py`, `test_transcription_api.py`, `test_e2e_moment_detection.py`, `test_e2e_rendering_pipeline.py`, `test_e2e_content_generation.py`).
+
+## Unified One-Click AI Clipping System
+
+- **Endpoints (`backend/app/api/routes/clipping.py`)**:
+  - `POST /api/clipping-jobs` (`multipart/form-data`: `file`, `requested_clip_count` ∈ `{10, 30, 50, 100}`) — Reuses `upload_video()` and queues a unified `ClippingWorker` job.
+  - `GET /api/clipping-jobs/{job_id}` — Returns live stage (`queued`, `extracting_audio`, `transcribing`, `detecting_moments`, `creating_clips`, `adding_subtitles`, `completed`/`partially_completed`/`failed`), `progress_percentage`, `status_message`, and finished clips.
+  - `POST /api/clipping-jobs/{job_id}/retry` — Retries failed/partial jobs without duplicating completed clips.
+  - `GET /api/clips/{item_id}/stream` — Serves finished `720x1280` 9:16 subtitled MP4s with HTTP `206 Partial Content` byte-range support.
+  - `GET /api/clips/{item_id}/download` — Downloads finished MP4 clips as attachments.
+- **Root-Page Customer Studio (`frontend/src/components/studio/ClipporaStudioSection.tsx`)**:
+  - Embedded below the landing page at `/#clippora-studio` with Attach Video, Choose Clip Count, `Start Clipping`, live stage progress, `localStorage` refresh persistence, playable 9:16 previews, MP4 downloads, and batch ZIP download.

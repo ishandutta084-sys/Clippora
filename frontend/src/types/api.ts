@@ -411,3 +411,71 @@ export interface DeleteContentResponse {
   content_id: string
   message: string
 }
+
+export type ClipCountOption = 10 | 30 | 50 | 100
+
+export interface ClipResultItem {
+  item_id: string
+  clip_id?: string | null
+  burned_clip_id?: string | null
+  candidate_id: string
+  item_index: number
+  start_time: number
+  end_time: number
+  duration_seconds: number
+  file_size?: number | null
+  output_filename?: string | null
+  source_filename: string
+  subtitles_burned: boolean
+  status: string
+  error_message?: string | null
+  stream_url?: string | null
+  download_url?: string | null
+  thumbnail_url?: string | null
+}
+
+export interface TranscriptionChunkProgress {
+  total_chunks: number
+  completed_chunks: number
+  failed_chunks: number
+  active_chunks: number[]
+  percentage: number
+  status: string
+}
+
+export interface IncrementalDetectionProgress {
+  transcript_chunks_completed: number
+  transcript_chunks_remaining: number
+  candidates_detected: number
+  candidates_accepted: number
+  candidates_rejected: number
+  candidates_awaiting_context: number
+  candidates_ready_for_rendering: number
+  candidates_rendered: number
+  duplicates_removed?: number
+}
+
+export interface ClippingJobResponse {
+  job_id: string
+  video_id: string
+  render_job_id?: string | null
+  status: 'queued' | 'processing' | 'completed' | 'partially_completed' | 'failed' | 'cancelled' | string
+  current_stage: string
+  progress_percentage: number
+  requested_clip_count: number
+  found_clip_count?: number | null
+  completed_clip_count?: number
+  failed_clip_count?: number
+  remaining_clip_count?: number
+  priority_clips_ready?: boolean
+  is_background_processing?: boolean
+  transcription_progress?: TranscriptionChunkProgress | null
+  incremental_detection?: IncrementalDetectionProgress | null
+  status_message?: string | null
+  error_message?: string | null
+  created_at: string
+  started_at?: string | null
+  completed_at?: string | null
+  updated_at: string
+  clips: ClipResultItem[]
+}

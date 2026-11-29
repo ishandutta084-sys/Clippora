@@ -15,6 +15,12 @@ from app.db.database import (
     delete_video_by_id,
     get_storage_db_stats,
 )
+from app.services.storage import (
+    InvalidStorageKeyError,
+    build_thumbnail_key,
+    build_video_key,
+    get_storage_backend,
+)
 from app.services.video_metadata import extract_video_metadata
 from app.services.thumbnail_service import generate_video_thumbnail
 from app.services.youtube_service import validate_youtube_url, download_youtube_video
@@ -196,7 +202,9 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
 
     video_id = str(uuid.uuid4())
     stored_filename = f"{video_id}.mp4"
-    target_path = settings.videos_dir / stored_filename
+    storage = get_storage_backend()
+    target_path = storage.get_local_path(build_video_key(stored_filename))
+    target_path.parent.mkdir(parents=True, exist_ok=True)
 
     total_bytes = 0
     first_chunk = True
@@ -310,7 +318,8 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
     thumbnail_url_val = None
     thumbnail_error_val = None
     thumbnail_filename = f"{video_id}.jpg"
-    dest_thumbnail_path = settings.thumbnails_dir / thumbnail_filename
+    dest_thumbnail_path = storage.get_local_path(build_thumbnail_key(thumbnail_filename))
+    dest_thumbnail_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
         duration = extracted_metadata.get("duration_seconds") if extracted_metadata else None
@@ -389,7 +398,9 @@ async def ingest_youtube_video(payload: YouTubeIngestRequest) -> Dict[str, Any]:
 
     video_id = str(uuid.uuid4())
     stored_filename = f"{video_id}.mp4"
-    target_path = settings.videos_dir / stored_filename
+    storage = get_storage_backend()
+    target_path = storage.get_local_path(build_video_key(stored_filename))
+    target_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
         download_info = download_youtube_video(
@@ -476,7 +487,8 @@ async def ingest_youtube_video(payload: YouTubeIngestRequest) -> Dict[str, Any]:
     thumbnail_url_val = None
     thumbnail_error_val = None
     thumbnail_filename = f"{video_id}.jpg"
-    dest_thumbnail_path = settings.thumbnails_dir / thumbnail_filename
+    dest_thumbnail_path = storage.get_local_path(build_thumbnail_key(thumbnail_filename))
+    dest_thumbnail_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
         duration = extracted_metadata.get("duration_seconds") if extracted_metadata else download_info.get("duration")
@@ -758,13 +770,14 @@ def get_video_thumbnail(video_id: str):
         )
 
     safe_filename = Path(video["thumbnail_filename"]).name
-    thumbnail_path = settings.thumbnails_dir / safe_filename
-
-    if not thumbnail_path.exists() or not thumbnail_path.is_file():
+    storage = get_storage_backend()
+    thumb_key = build_thumbnail_key(safe_filename)
+    if not storage.exists(thumb_key):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Thumbnail file is missing from local storage.",
         )
+    thumbnail_path = storage.get_local_path(thumb_key, must_exist=True)
 
     return FileResponse(
         path=thumbnail_path,
@@ -794,31 +807,27 @@ def delete_video(video_id: str) -> Dict[str, Any]:
 
     deleted_video_file = False
     deleted_thumbnail_file = False
+    storage = get_storage_backend()
 
-    # 1. Resolve and remove stored video file safely
+    # 1. Resolve and remove stored video file safely via StorageBackend
     stored_name = Path(video["stored_filename"]).name
-    video_path = (settings.videos_dir / stored_name).resolve()
-    
-    # Path traversal safety check
-    if not video_path.is_relative_to(settings.videos_dir.resolve()):
+    try:
+        video_key = build_video_key(stored_name)
+    except InvalidStorageKeyError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Path traversal detected in stored video filename.",
         )
+    deleted_video_file = storage.delete(video_key)
 
-    if video_path.exists() and video_path.is_file():
-        video_path.unlink(missing_ok=True)
-        deleted_video_file = True
-
-    # 2. Resolve and remove stored thumbnail file safely
+    # 2. Resolve and remove stored thumbnail file safely via StorageBackend
     if video["thumbnail_filename"]:
         thumb_name = Path(video["thumbnail_filename"]).name
-        thumb_path = (settings.thumbnails_dir / thumb_name).resolve()
-        
-        if thumb_path.is_relative_to(settings.thumbnails_dir.resolve()):
-            if thumb_path.exists() and thumb_path.is_file():
-                thumb_path.unlink(missing_ok=True)
-                deleted_thumbnail_file = True
+        try:
+            thumb_key = build_thumbnail_key(thumb_name)
+            deleted_thumbnail_file = storage.delete(thumb_key)
+        except InvalidStorageKeyError:
+            deleted_thumbnail_file = False
 
     # 3. Remove SQLite database record
     db_deleted = delete_video_by_id(video_id)

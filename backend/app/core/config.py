@@ -1,6 +1,6 @@
 from pathlib import Path
 from typing import Optional
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Base directory resolved reliably to the backend root directory
@@ -11,6 +11,18 @@ class Settings(BaseSettings):
     app_name: str = "Clippora"
     app_version: str = "0.1.0"
     debug: bool = True
+
+    # Storage & Worker Abstraction Configuration (Phase 9.1)
+    storage_backend: str = Field(
+        default="local",
+        validation_alias="STORAGE_BACKEND",
+        description="Active storage backend provider ('local' in Phase 9.1)",
+    )
+    worker_mode: str = Field(
+        default="local",
+        validation_alias="WORKER_MODE",
+        description="Active worker dispatch mode ('local' in Phase 9.1)",
+    )
 
     # Storage Configuration
     storage_dir: Path = Field(
@@ -89,9 +101,16 @@ class Settings(BaseSettings):
         description="Default pixel format for rendered clips",
     )
     rendering_preset: str = Field(
-        default="medium",
+        default="veryfast",
         validation_alias="RENDERING_PRESET",
         description="Default FFmpeg encoding speed/compression preset",
+    )
+    rendering_crf: int = Field(
+        default=23,
+        ge=0,
+        le=51,
+        validation_alias="RENDERING_CRF",
+        description="Default libx264 Constant Rate Factor (CRF) for rendered clips",
     )
     rendering_container: str = Field(
         default="mp4",
@@ -233,13 +252,27 @@ class Settings(BaseSettings):
         description="Default left/right horizontal safe-area margin for 720x1280 burned subtitles",
     )
 
-    # Batch Rendering Worker Configuration (Phase 5, Task 5.7)
+    # Batch Rendering Worker Configuration (Phase 5, Task 5.7 & Phase 8.2E)
     rendering_worker_concurrency: int = Field(
         default=1,
         ge=1,
         le=2,
         validation_alias="RENDERING_WORKER_CONCURRENCY",
         description="Maximum concurrent local batch rendering worker threads (default: 1)",
+    )
+    rendering_clip_concurrency: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        validation_alias="RENDERING_CLIP_CONCURRENCY",
+        description="Maximum concurrent clip FFmpeg processes across local rendering (default: 2)",
+    )
+    rendering_ffmpeg_threads: int = Field(
+        default=4,
+        ge=0,
+        le=16,
+        validation_alias="RENDERING_FFMPEG_THREADS",
+        description="FFmpeg -threads limit per clip render worker (0 = auto, default: 4)",
     )
     rendering_max_queued_jobs: int = Field(
         default=5,
@@ -371,7 +404,7 @@ class Settings(BaseSettings):
 
     # Faster-Whisper Transcription Configuration (Phase 3)
     whisper_model_size: str = Field(
-        default="small",
+        default="base",
         validation_alias="WHISPER_MODEL_SIZE",
         description="Faster-Whisper model size (e.g. tiny, base, small, medium, large-v3)",
     )
@@ -385,20 +418,43 @@ class Settings(BaseSettings):
         validation_alias="WHISPER_COMPUTE_TYPE",
         description="Quantized computation precision for CPU inference (int8)",
     )
+    whisper_cpu_threads: int = Field(
+        default=4,
+        ge=0,
+        le=32,
+        validation_alias="WHISPER_CPU_THREADS",
+        description="Number of CPU threads allocated to Faster-Whisper CTranslate2 (0 = library default)",
+    )
     whisper_language: Optional[str] = Field(
         default=None,
         validation_alias="WHISPER_LANGUAGE",
         description="Spoken language code for transcription (None for automatic detection)",
     )
     whisper_beam_size: int = Field(
-        default=5,
+        default=1,
         validation_alias="WHISPER_BEAM_SIZE",
         description="Beam size for transcription decoding search",
+    )
+    whisper_best_of: int = Field(
+        default=1,
+        ge=1,
+        validation_alias="WHISPER_BEST_OF",
+        description="Number of candidates when sampling (best_of)",
     )
     whisper_vad_filter: bool = Field(
         default=True,
         validation_alias="WHISPER_VAD_FILTER",
         description="Enable Silero VAD speech filter to suppress non-speech intervals",
+    )
+    whisper_condition_on_previous_text: bool = Field(
+        default=True,
+        validation_alias="WHISPER_CONDITION_ON_PREVIOUS_TEXT",
+        description="Condition decoding on previous segment text for continuity",
+    )
+    transcription_profile: str = Field(
+        default="balanced",
+        validation_alias="TRANSCRIPTION_PROFILE",
+        description="Transcription engine profile ('fast', 'balanced', 'accurate', or 'custom')",
     )
     transcription_worker_concurrency: int = Field(
         default=1,
@@ -412,6 +468,26 @@ class Settings(BaseSettings):
         ge=1,
         validation_alias="TRANSCRIPTION_MAX_QUEUED_JOBS",
         description="Maximum number of active/queued transcription jobs allowed in local queue",
+    )
+    transcription_chunk_duration_seconds: float = Field(
+        default=300.0,
+        gt=10.0,
+        validation_alias="TRANSCRIPTION_CHUNK_DURATION_SECONDS",
+        description="Target duration in seconds per audio chunk for long-video transcription (default: 300s / 5 min)",
+    )
+    transcription_chunk_overlap_seconds: float = Field(
+        default=3.0,
+        ge=0.0,
+        le=30.0,
+        validation_alias="TRANSCRIPTION_CHUNK_OVERLAP_SECONDS",
+        description="Overlap in seconds between adjacent audio chunks to preserve boundary speech",
+    )
+    transcription_chunk_concurrency: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        validation_alias="TRANSCRIPTION_CHUNK_CONCURRENCY",
+        description="Maximum concurrent chunk transcription workers on local CPU (default: 2)",
     )
 
     # AI Moment Detection Configuration (Phase 4)
@@ -479,6 +555,33 @@ class Settings(BaseSettings):
     moment_rank_weight_boundary: float = Field(default=10.0, ge=0.0, validation_alias="MOMENT_RANK_WEIGHT_BOUNDARY")
     moment_diversity_penalty: float = Field(default=2.0, ge=0.0, le=20.0, validation_alias="MOMENT_DIVERSITY_PENALTY")
 
+    @field_validator("storage_backend")
+    @classmethod
+    def _validate_storage_backend(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        supported = {"local"}
+        if normalized not in supported:
+            raise ValueError(
+                f"Unsupported STORAGE_BACKEND='{value}'. Supported values: {sorted(supported)}."
+            )
+        return normalized
+
+    @field_validator("worker_mode")
+    @classmethod
+    def _validate_worker_mode(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        supported = {"local"}
+        if normalized not in supported:
+            raise ValueError(
+                f"Unsupported WORKER_MODE='{value}'. Supported values: {sorted(supported)}."
+            )
+        return normalized
+
+    def validate_runtime_configuration(self) -> None:
+        """Validate provider-independent runtime configuration at startup."""
+        self._validate_storage_backend(self.storage_backend)
+        self._validate_worker_mode(self.worker_mode)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -524,6 +627,14 @@ class Settings(BaseSettings):
         return self.storage_dir / "clippora.db"
 
     # Direct uppercase property aliases
+    @property
+    def STORAGE_BACKEND(self) -> str:
+        return self.storage_backend
+
+    @property
+    def WORKER_MODE(self) -> str:
+        return self.worker_mode
+
     @property
     def STORAGE_DIR(self) -> Path:
         return self.storage_dir

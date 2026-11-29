@@ -12,7 +12,8 @@ venv/
 !.env.example
 
 # Generated files
-storage/
+/storage/
+/backend/storage/
 uploads/
 outputs/
 temp/

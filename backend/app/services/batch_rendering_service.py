@@ -10,11 +10,14 @@ streaming ZIP export with manifest generation.
 import json
 import logging
 import math
+import os
 import re
+import shutil
 import threading
+import time
 import uuid
 import zipfile
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -25,29 +28,39 @@ from app.core.config import settings
 from app.db.database import (
     cancel_queued_render_job,
     count_active_render_jobs,
+    create_burned_clip_record,
+    create_clip_record,
     create_render_job,
     find_active_matching_render_job,
     get_render_job,
     get_video_by_id,
     list_render_job_items,
     requeue_failed_render_job_items,
+    update_burned_clip_record,
+    update_clip_record,
     update_render_job_item,
     update_render_job_state,
 )
 from app.services.clip_extraction_service import extract_clip
+from app.services.rendering_service import execute_ffmpeg_command
 from app.services.subtitle_burning_service import (
     SubtitleStyleConfig,
     SubtitleStylePreset,
+    build_force_style_string,
     burn_subtitles_into_clip,
+    escape_ffmpeg_filter_path,
     resolve_subtitle_style,
 )
 from app.services.subtitle_service import SubtitleFormat, generate_subtitles_for_clip
+from app.services.thumbnail_service import generate_video_thumbnail
 from app.services.vertical_conversion_service import (
     VerticalConversionMode,
+    build_vertical_filter_graph,
     convert_clip_to_vertical,
     resolve_conversion_mode,
     validate_vertical_dimensions,
 )
+from app.services.video_metadata import extract_video_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +168,75 @@ def _sanitize_error(message: str) -> str:
 # Bounded Local Rendering Worker
 # ---------------------------------------------------------------------------
 
+_GLOBAL_SEMAPHORE_LOCK = threading.Lock()
+_GLOBAL_SEMAPHORE_CAPACITY: int = 0
+_GLOBAL_RENDER_SEMAPHORE: Optional[threading.Semaphore] = None
+
+
+def resolve_clip_concurrency_and_threads() -> tuple[int, int]:
+    """
+    Resolve safe bounded clip concurrency and per-process FFmpeg -threads
+    without oversubscribing local CPU cores.
+    """
+    logical_cpus = max(1, os.cpu_count() or 4)
+    clip_conc = max(1, min(int(settings.rendering_clip_concurrency), logical_cpus))
+    max_threads_per_worker = max(1, logical_cpus // clip_conc)
+    configured_threads = int(settings.rendering_ffmpeg_threads)
+    ffmpeg_threads = (
+        min(configured_threads, max_threads_per_worker)
+        if configured_threads > 0
+        else min(4, max_threads_per_worker)
+    )
+    return clip_conc, ffmpeg_threads
+
+
+def _get_global_render_semaphore(capacity: int) -> threading.Semaphore:
+    """Return process-wide bounded semaphore capping total simultaneous FFmpeg clip renders."""
+    global _GLOBAL_SEMAPHORE_CAPACITY, _GLOBAL_RENDER_SEMAPHORE
+    with _GLOBAL_SEMAPHORE_LOCK:
+        if _GLOBAL_RENDER_SEMAPHORE is None or _GLOBAL_SEMAPHORE_CAPACITY != capacity:
+            _GLOBAL_RENDER_SEMAPHORE = threading.Semaphore(capacity)
+            _GLOBAL_SEMAPHORE_CAPACITY = capacity
+        return _GLOBAL_RENDER_SEMAPHORE
+
+
+def _ensure_rendered_disk_space(target_dir: Path) -> None:
+    """Verify sufficient free disk space before launching FFmpeg rendering."""
+    min_mb = int(settings.clip_extraction_min_free_disk_mb)
+    if min_mb <= 0:
+        return
+    target_dir.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(target_dir).free
+    if free_bytes < min_mb * 1024 * 1024:
+        raise BatchRenderError(
+            f"Insufficient free disk space ({free_bytes // (1024 * 1024)} MB free, {min_mb} MB required)."
+        )
+
+
+def _render_item_single_pass_impl(
+    worker: "RenderingWorker",
+    *,
+    job_id: str,
+    item_id: str,
+    video_id: str,
+    cand_id: str,
+    start_t: float,
+    end_t: float,
+    cfg: Dict[str, Any],
+    ffmpeg_threads: int,
+) -> tuple[str, int, float]:
+    return worker._render_item_single_pass(
+        job_id=job_id,
+        item_id=item_id,
+        video_id=video_id,
+        cand_id=cand_id,
+        start_t=start_t,
+        end_t=end_t,
+        cfg=cfg,
+        ffmpeg_threads=ffmpeg_threads,
+    )
+
+
 class RenderingWorker:
     """
     Bounded in-process ThreadPoolExecutor worker for local batch rendering.
@@ -235,45 +317,49 @@ class RenderingWorker:
             self._pending_job_ids.discard(job_id)
             self._futures.discard(future)
 
-    def _execute_batch_job(self, job_id: str) -> None:
-        """Execute each non-completed item in the batch sequentially."""
-        job = get_render_job(job_id)
-        if not job or job["status"] == "cancelled":
-            logger.info("Skipping render job %s (missing or cancelled).", job_id)
-            return
+    def _render_single_item(
+        self,
+        *,
+        job_id: str,
+        video_id: str,
+        item: Dict[str, Any],
+        cfg: Dict[str, Any],
+        clip_conc: int,
+        ffmpeg_threads: int,
+    ) -> tuple[bool, str, Optional[str]]:
+        """Render a single item under the global process-wide FFmpeg semaphore."""
+        sem = _get_global_render_semaphore(clip_conc)
+        item_id = item["id"]
+        cand_id = item["candidate_id"]
+        start_t = float(item["start_time"])
+        end_t = float(item["end_time"])
 
-        cfg = json.loads(job["request_config"])
-        video_id = job["video_id"]
-        total_clips = int(job["total_clips"])
-
-        update_render_job_state(
-            job_id,
-            status="processing",
-            current_stage="processing",
-            set_started=True,
-        )
-
-        items = list_render_job_items(job_id)
-        completed_count = sum(1 for it in items if it["status"] == "completed")
-        failed_count = 0
-        errors: List[str] = []
-
-        for item in items:
-            if item["status"] == "completed":
-                continue
-
-            # Check if job was cancelled before starting next clip
+        sem.acquire()
+        try:
             latest_job = get_render_job(job_id)
-            if not latest_job or latest_job["status"] == "cancelled":
-                return
+            if self._shutting_down or not latest_job or latest_job["status"] == "cancelled":
+                return False, item_id, "cancelled"
 
-            item_id = item["id"]
-            cand_id = item["candidate_id"]
-            start_t = float(item["start_time"])
-            end_t = float(item["end_time"])
+            _ensure_rendered_disk_space(settings.rendered_dir)
 
-            try:
-                # 1. Extract clip
+            can_single_pass = (
+                bool(cfg.get("single_pass", False))
+                and cfg.get("conversion_mode")
+                in (VerticalConversionMode.FIT.value, VerticalConversionMode.CENTER_CROP.value)
+                and cfg.get("subtitles_enabled", True)
+            )
+            if can_single_pass:
+                final_filename, final_size, final_duration = self._render_item_single_pass(
+                    job_id=job_id,
+                    item_id=item_id,
+                    video_id=video_id,
+                    cand_id=cand_id,
+                    start_t=start_t,
+                    end_t=end_t,
+                    cfg=cfg,
+                    ffmpeg_threads=ffmpeg_threads,
+                )
+            else:
                 update_render_job_item(item_id, status="processing", current_stage="extracting_clip")
                 update_render_job_state(job_id, current_stage="extracting_clip")
                 extract_res = extract_clip(
@@ -284,7 +370,6 @@ class RenderingWorker:
                 )
                 update_render_job_item(item_id, extracted_clip_id=extract_res.clip_id)
 
-                # 2. Vertical conversion + cropping
                 update_render_job_item(item_id, current_stage="converting_vertical")
                 update_render_job_state(job_id, current_stage="converting_vertical")
                 vert_res = convert_clip_to_vertical(
@@ -299,7 +384,6 @@ class RenderingWorker:
                 final_size = vert_res.file_size
                 final_duration = vert_res.duration_seconds
 
-                # 3 & 4. Optional subtitles generation & burning
                 if cfg.get("subtitles_enabled", True):
                     update_render_job_item(item_id, current_stage="generating_subtitles")
                     update_render_job_state(job_id, current_stage="generating_subtitles")
@@ -323,40 +407,153 @@ class RenderingWorker:
                     final_size = burn_res.file_size
                     final_duration = burn_res.duration_seconds
 
-                update_render_job_item(
-                    item_id,
-                    status="completed",
-                    current_stage="completed",
-                    final_output_filename=final_filename,
-                    final_file_size=final_size,
-                    final_duration_seconds=final_duration,
-                    error_message=None,
+            # Generate per-clip JPEG thumbnail without invalidating a successful clip on failure
+            try:
+                rendered_clip_path = (
+                    settings.rendered_dir.resolve() / Path(final_filename).name
+                ).resolve()
+                clip_thumb_path = (
+                    settings.thumbnails_dir.resolve() / f"clip_{item_id}.jpg"
+                ).resolve()
+                generate_video_thumbnail(
+                    rendered_clip_path, final_duration, clip_thumb_path, timeout=10.0
                 )
-                completed_count += 1
-            except Exception as exc:
-                sanitized = _sanitize_error(str(exc))
-                logger.warning("Batch item %s (candidate=%s) failed: %s", item_id, cand_id, sanitized)
-                update_render_job_item(
-                    item_id,
-                    status="failed",
-                    current_stage="failed",
-                    error_message=sanitized,
-                )
-                failed_count += 1
-                errors.append(f"{cand_id}: {sanitized}")
+            except Exception as thumb_exc:
+                logger.debug("Clip thumbnail generation skipped for %s: %s", item_id, thumb_exc)
 
-            processed = completed_count + failed_count
-            pct = round((processed / max(1, total_clips)) * 100.0, 2)
-            update_render_job_state(
-                job_id,
-                completed_clips=completed_count,
-                failed_clips=failed_count,
-                progress_percentage=pct,
+            update_render_job_item(
+                item_id,
+                status="completed",
+                current_stage="completed",
+                final_output_filename=final_filename,
+                final_file_size=final_size,
+                final_duration_seconds=final_duration,
+                error_message=None,
             )
+            return True, item_id, None
+        except Exception as exc:
+            sanitized = _sanitize_error(str(exc))
+            logger.warning("Batch item %s (candidate=%s) failed: %s", item_id, cand_id, sanitized)
+            update_render_job_item(
+                item_id,
+                status="failed",
+                current_stage="failed",
+                error_message=sanitized,
+            )
+            return False, item_id, f"{cand_id}: {sanitized}"
+        finally:
+            sem.release()
 
-        if failed_count == 0 and completed_count == total_clips:
+    def _render_items_bounded(
+        self,
+        job_id: str,
+        *,
+        finalize_job: bool = True,
+    ) -> None:
+        """Render non-completed items in `job_id` using bounded parallel FFmpeg workers."""
+        job = get_render_job(job_id)
+        if not job or job["status"] == "cancelled":
+            logger.info("Skipping render job %s (missing or cancelled).", job_id)
+            return
+
+        cfg = json.loads(job["request_config"])
+        video_id = job["video_id"]
+
+        update_render_job_state(
+            job_id,
+            status="processing",
+            current_stage="processing",
+            set_started=True,
+        )
+
+        items = list_render_job_items(job_id)
+        pending_items = [it for it in items if it["status"] != "completed"]
+        completed_count = sum(1 for it in items if it["status"] == "completed")
+        failed_count = 0
+        errors: List[str] = []
+        batch_t0 = time.perf_counter()
+        total_clips = int(job["total_clips"])
+        priority_target = min(3, total_clips)
+
+        clip_conc, ffmpeg_threads = resolve_clip_concurrency_and_threads()
+        state_lock = threading.Lock()
+        first_logged = completed_count >= 1
+        priority_logged = completed_count >= priority_target
+
+        if pending_items:
+            max_workers = min(clip_conc, len(pending_items))
+            with ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix=f"clippora-clip-{job_id[:8]}",
+            ) as executor:
+                future_map = {
+                    executor.submit(
+                        self._render_single_item,
+                        job_id=job_id,
+                        video_id=video_id,
+                        item=it,
+                        cfg=cfg,
+                        clip_conc=clip_conc,
+                        ffmpeg_threads=ffmpeg_threads,
+                    ): it
+                    for it in pending_items
+                }
+                for fut in as_completed(future_map):
+                    ok, item_id, err_str = fut.result()
+                    if err_str == "cancelled":
+                        for rem in future_map:
+                            rem.cancel()
+                        return
+                    with state_lock:
+                        if ok:
+                            completed_count += 1
+                            elapsed_render = time.perf_counter() - batch_t0
+                            if not first_logged and completed_count >= 1:
+                                first_logged = True
+                                logger.info(
+                                    "Batch render milestone=first_clip job_id=%s item_id=%s render_elapsed=%.3fs",
+                                    job_id,
+                                    item_id,
+                                    elapsed_render,
+                                )
+                            if not priority_logged and completed_count >= priority_target:
+                                priority_logged = True
+                                logger.info(
+                                    "Batch render milestone=priority_clips_ready job_id=%s count=%d render_elapsed=%.3fs",
+                                    job_id,
+                                    completed_count,
+                                    elapsed_render,
+                                )
+                        else:
+                            failed_count += 1
+                            if err_str:
+                                errors.append(err_str)
+
+                        processed = completed_count + failed_count
+                        pct = round((processed / max(1, total_clips)) * 100.0, 2)
+                        update_render_job_state(
+                            job_id,
+                            completed_clips=completed_count,
+                            failed_clips=failed_count,
+                            progress_percentage=pct,
+                        )
+
+        if not finalize_job:
+            return
+
+        # Re-read final items so incremental appends and retries are counted accurately
+        latest_job = get_render_job(job_id)
+        if not latest_job or latest_job["status"] == "cancelled":
+            return
+
+        final_items = list_render_job_items(job_id)
+        final_total = len(final_items)
+        final_completed = sum(1 for it in final_items if it["status"] == "completed")
+        final_failed = sum(1 for it in final_items if it["status"] == "failed")
+
+        if final_failed == 0 and final_completed == final_total and final_total > 0:
             final_status = "completed"
-        elif completed_count > 0:
+        elif final_completed > 0:
             final_status = "partially_completed"
         else:
             final_status = "failed"
@@ -365,20 +562,185 @@ class RenderingWorker:
         update_render_job_state(
             job_id,
             status=final_status,
-            completed_clips=completed_count,
-            failed_clips=failed_count,
+            completed_clips=final_completed,
+            failed_clips=final_failed,
             progress_percentage=100.0,
             current_stage=final_status,
             error_summary=error_summary,
             set_completed=True,
         )
         logger.info(
-            "Batch render job %s finished: status=%s completed=%d failed=%d",
+            "Batch render job %s finished: status=%s completed=%d failed=%d conc=%d threads=%d",
             job_id,
             final_status,
-            completed_count,
-            failed_count,
+            final_completed,
+            final_failed,
+            clip_conc,
+            ffmpeg_threads,
         )
+
+    def render_pending_items_incremental(self, job_id: str) -> None:
+        """Render currently queued items for an active incremental job without finalizing it."""
+        self._render_items_bounded(job_id, finalize_job=False)
+
+    def _execute_batch_job(self, job_id: str) -> None:
+        """Execute all non-completed items in the batch using bounded parallel rendering."""
+        self._render_items_bounded(job_id, finalize_job=True)
+
+    def _render_item_single_pass(
+        self,
+        *,
+        job_id: str,
+        item_id: str,
+        video_id: str,
+        cand_id: str,
+        start_t: float,
+        end_t: float,
+        cfg: Dict[str, Any],
+        ffmpeg_threads: int = 0,
+    ) -> tuple[str, int, float]:
+        """
+        Single-pass FFmpeg render: seeks source video, scales/pads or center-crops
+        to 9:16, burns synchronized subtitles, and encodes H.264/AAC once.
+        """
+        video = get_video_by_id(video_id)
+        if not video:
+            raise BatchVideoNotFoundError(f"Source video '{video_id}' not found.")
+
+        source_path = (settings.videos_dir.resolve() / Path(video["stored_filename"]).name).resolve()
+        if not source_path.is_relative_to(settings.videos_dir.resolve()) or not source_path.is_file():
+            raise BatchValidationError("Source video file is missing from storage.")
+
+        duration = round(end_t - start_t, 3)
+        clip_id = str(uuid.uuid4())
+        burned_id = str(uuid.uuid4())
+        output_filename = f"clip_{clip_id[:8]}_{burned_id.replace('-', '')}.mp4"
+        output_path = (settings.rendered_dir.resolve() / output_filename).resolve()
+
+        create_clip_record(
+            clip_id=clip_id,
+            video_id=video_id,
+            candidate_id=cand_id,
+            start_time=start_t,
+            end_time=end_t,
+            requested_duration=duration,
+            status="PROCESSING",
+        )
+        update_render_job_item(item_id, status="processing", current_stage="generating_subtitles", extracted_clip_id=clip_id)
+        update_render_job_state(job_id, current_stage="generating_subtitles")
+
+        sub_res = generate_subtitles_for_clip(
+            clip_id=clip_id,
+            subtitle_format=cfg.get("subtitle_format", "srt"),
+        )
+        update_render_job_item(item_id, subtitle_id=sub_res.subtitle_id, current_stage="burning_subtitles")
+        update_render_job_state(job_id, current_stage="burning_subtitles")
+
+        sub_path = (settings.subtitles_dir.resolve() / Path(sub_res.stored_filename).name).resolve()
+        mode = resolve_conversion_mode(cfg["conversion_mode"])
+        w = int(cfg.get("output_width", settings.vertical_output_width))
+        h = int(cfg.get("output_height", settings.vertical_output_height))
+        vert_filter = build_vertical_filter_graph(
+            mode=mode,
+            width=w,
+            height=h,
+            pad_color=settings.vertical_fit_pad_color,
+            pixel_format=settings.rendering_pixel_format,
+        )
+
+        custom_style_raw = cfg.get("custom_subtitle_style")
+        custom_style_obj = SubtitleStyleConfig(**custom_style_raw) if isinstance(custom_style_raw, dict) else custom_style_raw
+        style_cfg = resolve_subtitle_style(
+            preset=cfg.get("subtitle_preset", "classic"),
+            custom_style=custom_style_obj,
+        )
+        escaped_sub = escape_ffmpeg_filter_path(sub_path)
+        force_style = build_force_style_string(style_cfg)
+        vf_chain = f"{vert_filter},subtitles='{escaped_sub}':charenc=UTF-8:original_size={w}x{h}:force_style='{force_style}'"
+
+        has_audio = bool(video.get("audio_codec"))
+        ffmpeg_args: List[str] = [
+            "-y",
+            "-ss", f"{start_t:.3f}",
+            "-i", str(source_path),
+            "-t", f"{duration:.3f}",
+            "-vf", vf_chain,
+            "-map", "0:v:0",
+        ]
+        if has_audio:
+            ffmpeg_args.extend(["-map", "0:a:0?"])
+        else:
+            ffmpeg_args.append("-an")
+
+        ffmpeg_args.extend([
+            "-c:v", settings.rendering_video_codec,
+            "-preset", settings.rendering_preset,
+            "-crf", str(settings.rendering_crf),
+            "-pix_fmt", settings.rendering_pixel_format,
+            "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart",
+        ])
+        if ffmpeg_threads > 0:
+            ffmpeg_args.extend(["-threads", str(ffmpeg_threads)])
+        if has_audio:
+            ffmpeg_args.extend(["-c:a", settings.rendering_audio_codec, "-af", "aresample=async=1:first_pts=0"])
+
+        create_burned_clip_record(
+            burned_id=burned_id,
+            source_clip_id=clip_id,
+            subtitle_id=sub_res.subtitle_id,
+            video_id=video_id,
+            style_preset=style_cfg.preset.value,
+            style_config=json.dumps(style_cfg.model_dump()),
+            source_variant_id=None,
+            status="PROCESSING",
+        )
+
+        try:
+            res = execute_ffmpeg_command(
+                ffmpeg_args,
+                output_path=output_path,
+                timeout=settings.rendering_timeout_seconds,
+            )
+        except Exception as exc:
+            update_clip_record(clip_id, status="FAILED", error_message=_sanitize_error(str(exc)))
+            update_burned_clip_record(burned_id, status="FAILED", error_message=_sanitize_error(str(exc)))
+            raise
+
+        if res.returncode != 0 or not output_path.is_file():
+            err_text = _sanitize_error(res.stderr or "Single-pass render failed")
+            update_clip_record(clip_id, status="FAILED", error_message=err_text)
+            update_burned_clip_record(burned_id, status="FAILED", error_message=err_text)
+            raise BatchRenderError(err_text)
+
+        ok_meta, meta, meta_err = extract_video_metadata(output_path, timeout=settings.ffprobe_timeout_seconds)
+        if not ok_meta or not meta:
+            output_path.unlink(missing_ok=True)
+            raise BatchRenderError(meta_err or "Failed to validate rendered MP4.")
+        if int(meta.get("width") or 0) != w or int(meta.get("height") or 0) != h:
+            output_path.unlink(missing_ok=True)
+            raise BatchRenderError(f"Invalid output dimensions {meta.get('width')}x{meta.get('height')}.")
+
+        file_size = output_path.stat().st_size
+        final_dur = float(meta.get("duration_seconds") or duration)
+        update_clip_record(
+            clip_id,
+            status="COMPLETED",
+            actual_duration=final_dur,
+            stored_filename=output_filename,
+            file_size=file_size,
+        )
+        update_burned_clip_record(
+            burned_id,
+            status="COMPLETED",
+            output_filename=output_filename,
+            file_size=file_size,
+            duration_seconds=final_dur,
+            width=w,
+            height=h,
+        )
+        update_render_job_item(item_id, burned_clip_id=burned_id)
+        return output_filename, file_size, final_dur
 
 
 _rendering_worker = RenderingWorker()

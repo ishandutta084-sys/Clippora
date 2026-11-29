@@ -4,11 +4,12 @@ import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from app.core.config import settings
 from app.services.audio_service import verify_audio_file
 from app.services.transcription.model_manager import get_whisper_model_manager
+from app.services.transcription.profiles import resolve_transcription_profile
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +182,7 @@ def transcribe_audio_file(
     beam_size: Optional[int] = None,
     vad_filter: Optional[bool] = None,
     raise_on_empty: bool = False,
+    progress_callback: Optional[Callable[[float, float], None]] = None,
 ) -> TranscriptionResult:
     """
     Synchronous Faster-Whisper transcription service suitable for worker/thread-pool execution.
@@ -191,11 +193,25 @@ def transcribe_audio_file(
     """
     resolved_audio = validate_audio_input(audio_path)
 
+    profile = resolve_transcription_profile(
+        settings.transcription_profile,
+        fallback_model_size=settings.whisper_model_size,
+        fallback_compute_type=settings.whisper_compute_type,
+        fallback_beam_size=settings.whisper_beam_size,
+        fallback_best_of=settings.whisper_best_of,
+        fallback_vad_filter=settings.whisper_vad_filter,
+        fallback_condition_on_previous_text=settings.whisper_condition_on_previous_text,
+        fallback_cpu_threads=settings.whisper_cpu_threads,
+        fallback_chunk_concurrency=settings.transcription_chunk_concurrency,
+    )
+
     effective_language = validate_language_code(
         language if language is not None else settings.whisper_language
     )
-    effective_beam_size = beam_size if beam_size is not None else settings.whisper_beam_size
-    effective_vad_filter = vad_filter if vad_filter is not None else settings.whisper_vad_filter
+    effective_beam_size = beam_size if beam_size is not None else profile.beam_size
+    effective_vad_filter = vad_filter if vad_filter is not None else profile.vad_filter
+    effective_best_of = profile.best_of
+    effective_cond_prev = profile.condition_on_previous_text
 
     if effective_beam_size < 1:
         raise TranscriptionExecutionError("Beam size must be at least 1.")
@@ -216,13 +232,27 @@ def transcribe_audio_file(
             str(resolved_audio),
             language=effective_language,
             beam_size=effective_beam_size,
+            best_of=effective_best_of,
+            condition_on_previous_text=effective_cond_prev,
             vad_filter=effective_vad_filter,
             word_timestamps=False,
         )
 
+        total_audio_dur = float(getattr(info, "duration", 0.0) or 0.0)
+        last_reported_at = 0.0
+
         # Consume the generator so inference executes and timing reflects full work
         for raw_seg in raw_segments_iter:
-            segments.append(_parse_and_validate_segment(raw_seg))
+            seg = _parse_and_validate_segment(raw_seg)
+            segments.append(seg)
+            if progress_callback is not None and total_audio_dur > 0.0:
+                now = time.monotonic()
+                if now - last_reported_at >= 1.0:
+                    last_reported_at = now
+                    try:
+                        progress_callback(min(seg.end, total_audio_dur), total_audio_dur)
+                    except Exception:
+                        pass
     except TranscriptionError:
         raise
     except Exception as exc:

@@ -1,10 +1,11 @@
+import json
 import logging
 import re
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional, Set
+from typing import Dict, Optional, Set
 
 from app.core.config import settings
 from app.db.database import (
@@ -16,6 +17,12 @@ from app.services.audio_service import extract_audio_from_video
 from app.services.transcript_formatter import (
     TranscriptValidationError,
     format_and_validate_transcript,
+)
+from app.services.transcription.audio_chunker import get_audio_duration_seconds
+from app.services.transcription.chunked_transcriber import (
+    ChunkProgressSnapshot,
+    TranscriptionCancelledError,
+    transcribe_audio_chunked,
 )
 from app.services.transcription_service import (
     AudioValidationError,
@@ -66,6 +73,7 @@ class TranscriptionWorker:
         self._shutting_down = False
         self._pending_job_ids: Set[str] = set()
         self._futures: Set[Future] = set()
+        self._cancel_events: Dict[str, threading.Event] = {}
 
     @property
     def is_running(self) -> bool:
@@ -190,7 +198,11 @@ class TranscriptionWorker:
                     raise WorkerError("Audio extraction tool is unavailable on the server.")
                 raise AudioValidationError("Failed to extract audio from the video file.")
 
-            # Stage 2: Transcribing
+            # Stage 2: Transcribing (chunked parallel for long audio, single-pass for short)
+            cancel_evt = threading.Event()
+            with self._lock:
+                self._cancel_events[job_id] = cancel_evt
+
             update_transcription_job_stage(
                 job_id,
                 status="processing",
@@ -198,10 +210,37 @@ class TranscriptionWorker:
                 current_stage="transcribing",
             )
 
-            raw_result = transcribe_audio_file(
-                audio_path=extracted_path,
-                language=language,
-            )
+            audio_dur = get_audio_duration_seconds(extracted_path)
+            if audio_dur > settings.transcription_chunk_duration_seconds:
+                def _on_chunk_progress(snap: ChunkProgressSnapshot) -> None:
+                    job_pct = 40 + int((snap.percentage / 100.0) * 45)
+                    update_transcription_job_stage(
+                        job_id,
+                        status="processing",
+                        progress=min(84, job_pct),
+                        current_stage="transcribing",
+                        chunk_progress_json=json.dumps(snap.to_dict()),
+                    )
+
+                raw_result, final_snap = transcribe_audio_chunked(
+                    audio_path=extracted_path,
+                    job_id=job_id,
+                    language=language,
+                    cancel_event=cancel_evt,
+                    progress_callback=_on_chunk_progress,
+                )
+                update_transcription_job_stage(
+                    job_id,
+                    status="processing",
+                    progress=85,
+                    current_stage="saving_transcript",
+                    chunk_progress_json=json.dumps(final_snap.to_dict()),
+                )
+            else:
+                raw_result = transcribe_audio_file(
+                    audio_path=extracted_path,
+                    language=language,
+                )
 
             # Stage 3: Formatting & saving transcript
             update_transcription_job_stage(
@@ -228,6 +267,15 @@ class TranscriptionWorker:
                 set_completed=True,
             )
 
+        except TranscriptionCancelledError:
+            logger.info("Transcription job %s cancelled.", job_id)
+            update_transcription_job_stage(
+                job_id,
+                status="cancelled",
+                progress=0,
+                current_stage="cancelled",
+                set_completed=True,
+            )
         except (
             UnsupportedLanguageError,
             AudioValidationError,
@@ -263,6 +311,7 @@ class TranscriptionWorker:
                 extracted_path.unlink(missing_ok=True)
             with self._lock:
                 self._pending_job_ids.discard(job_id)
+                self._cancel_events.pop(job_id, None)
 
 
 _worker_instance = TranscriptionWorker()

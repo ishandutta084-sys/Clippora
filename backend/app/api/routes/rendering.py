@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.db.database import get_render_job, list_render_job_items
+from app.services.storage import InvalidStorageKeyError, build_export_key, get_storage_backend
 from app.services.batch_rendering_service import (
     BatchConflictError,
     BatchExportResult,
@@ -288,9 +289,11 @@ def download_batch_export_endpoint(job_id: str):
             detail="No ZIP export has been prepared for this batch job.",
         )
 
-    exports_dir_resolved = settings.exports_dir.resolve()
-    zip_path = (exports_dir_resolved / fname).resolve()
-    if not zip_path.is_relative_to(exports_dir_resolved) or not zip_path.is_file():
+    storage = get_storage_backend()
+    try:
+        export_key = build_export_key(fname)
+        zip_path = storage.get_local_path(export_key, must_exist=True)
+    except (InvalidStorageKeyError, Exception):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Export archive file is missing from storage.",
