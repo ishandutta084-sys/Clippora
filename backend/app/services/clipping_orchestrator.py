@@ -41,15 +41,23 @@ from app.services.moment_detection.incremental_detector import IncrementalMoment
 from app.services.moment_detection_pipeline import detect_moments_for_video
 from app.services.storage import StorageError, build_video_key, get_storage_backend
 from app.services.subtitle_burning_service import SubtitleStylePreset
-from app.services.subtitle_service import SubtitleFormat
+from app.services.subtitle_service import (
+    SubtitleFormat,
+    register_live_transcript_segments,
+    unregister_live_transcript_segments,
+)
 from app.services.workers import WorkerConfigurationError, get_worker_dispatcher
 from app.services.transcript_formatter import format_and_validate_transcript
-from app.services.transcription.audio_chunker import get_audio_duration_seconds
+from app.services.transcription.audio_chunker import (
+    compute_chunk_windows,
+    get_audio_duration_seconds,
+)
 from app.services.transcription.chunked_transcriber import (
     ChunkProgressSnapshot,
     TranscriptionCancelledError,
     transcribe_audio_chunked,
 )
+from app.services.transcription.model_manager import get_whisper_model_manager
 from app.services.transcription.transcript_merger import ChunkTranscriptionOutput
 from app.services.transcription_service import transcribe_audio_file
 from app.services.vertical_conversion_service import VerticalConversionMode
@@ -231,7 +239,22 @@ class ClippingWorker:
             return
 
         temp_audio_path = settings.audio_dir / f"clipping_{job_id}_{uuid.uuid4().hex}.wav"
+        chunk0_audio_path = settings.audio_dir / f"clipping_{job_id}_chunk0_{uuid.uuid4().hex}.wav"
         extracted_audio: Optional[Path] = None
+        extracted_chunk0: Optional[Path] = None
+        priority_render_threads: List[threading.Thread] = []
+
+        def _register_chunk_live_segments(chunk_out: ChunkTranscriptionOutput) -> None:
+            segs = [
+                {
+                    "start_time": round(chunk_out.chunk_start + float(s.start), 4),
+                    "end_time": round(chunk_out.chunk_start + float(s.end), 4),
+                    "text": s.text,
+                }
+                for s in chunk_out.result.segments
+            ]
+            if segs:
+                register_live_transcript_segments(video_id, segs)
 
         try:
             job_t0 = time.perf_counter()
@@ -265,6 +288,155 @@ class ClippingWorker:
             }
 
             if not existing_transcript:
+                chunk_dur = settings.transcription_chunk_duration_seconds
+                chunk_overlap = settings.transcription_chunk_overlap_seconds
+                known_video_dur = float(video.get("duration_seconds") or 0.0)
+                early_lock = threading.Lock()
+                priority_dispatched = 0
+                priority_target = min(3, requested_count)
+                priority_render_lock = threading.Lock()
+
+                def _dispatch_priority_batch(cands_to_render: List[Any]) -> None:
+                    nonlocal render_job_id, priority_dispatched
+                    if not cands_to_render:
+                        return
+                    with early_lock:
+                        existing_cids = (
+                            {it["candidate_id"] for it in list_render_job_items(render_job_id)}
+                            if render_job_id and get_render_job(render_job_id)
+                            else set()
+                        )
+                        filtered = [c for c in cands_to_render if c.candidate_id not in existing_cids]
+                        if not filtered:
+                            return
+                        base_idx = len(existing_cids)
+                        items_payload = [
+                            {
+                                "id": str(uuid.uuid4()),
+                                "candidate_id": c.candidate_id,
+                                "item_index": base_idx + idx,
+                                "start_time": c.start_time,
+                                "end_time": c.end_time,
+                            }
+                            for idx, c in enumerate(filtered)
+                        ]
+                        if not render_job_id or not get_render_job(render_job_id):
+                            render_job_id = str(uuid.uuid4())
+                            create_render_job(
+                                job_id=render_job_id,
+                                video_id=video_id,
+                                items=items_payload,
+                                request_config_json=json.dumps(render_cfg),
+                            )
+                        else:
+                            append_render_job_items(render_job_id, video_id, items_payload)
+                        priority_dispatched += len(filtered)
+                        active_rjob_id = render_job_id
+                        update_clipping_job(
+                            job_id,
+                            render_job_id=active_rjob_id,
+                            current_stage="rendering_priority" if priority_dispatched <= priority_target else "creating_clips",
+                            status_message=f"Rendering first {min(priority_target, priority_dispatched)} priority clips...",
+                        )
+
+                    def _run_priority_render() -> None:
+                        with priority_render_lock:
+                            if cancel_event.is_set() or self._shutting_down:
+                                return
+                            get_rendering_worker().render_pending_items_incremental(
+                                active_rjob_id,
+                                priority=True,
+                            )
+
+                    t_pr = threading.Thread(
+                        target=_run_priority_render,
+                        name=f"clippora-priority-render-{job_id[:8]}",
+                        daemon=True,
+                    )
+                    t_pr.start()
+                    priority_render_threads.append(t_pr)
+
+                priority_chunk0_out: Optional[ChunkTranscriptionOutput] = None
+                if known_video_dur > chunk_dur + chunk_overlap:
+                    # Phase 9.2: Extract and transcribe Chunk 0 (0-303s) immediately
+                    t_c0_ext = time.perf_counter()
+                    update_clipping_job(
+                        job_id,
+                        current_stage="transcribing_priority",
+                        progress_percentage=12.0,
+                        status_message="Processing priority segment (0-5 min)...",
+                    )
+                    ok0, extracted_chunk0, err0 = extract_audio_from_video(
+                        video_path=video_path,
+                        output_path=chunk0_audio_path,
+                        overwrite=True,
+                        start_time=0.0,
+                        duration_seconds=chunk_dur + chunk_overlap,
+                    )
+                    if not ok0 or extracted_chunk0 is None:
+                        err_lower = (err0 or "").lower()
+                        if "no audio stream" in err_lower:
+                            raise ClippingError("Video contains no audio stream to transcribe.")
+                        raise ClippingError("Failed to extract priority audio segment.")
+                    logger.info(
+                        "Clipping stage=chunk0_extract job_id=%s video_id=%s duration=%.3fs",
+                        job_id,
+                        video_id,
+                        time.perf_counter() - t_c0_ext,
+                    )
+
+                    t_c0_tr = time.perf_counter()
+                    get_whisper_model_manager().get_model()
+                    res0 = transcribe_audio_file(
+                        audio_path=extracted_chunk0,
+                        language=None,
+                        raise_on_empty=False,
+                    )
+                    c0_end = round(min(known_video_dur, chunk_dur + chunk_overlap), 4)
+                    priority_chunk0_out = ChunkTranscriptionOutput(
+                        chunk_index=0,
+                        chunk_start=0.0,
+                        chunk_end=c0_end,
+                        result=res0,
+                    )
+                    _register_chunk_live_segments(priority_chunk0_out)
+                    logger.info(
+                        "Clipping stage=chunk0_transcribe job_id=%s video_id=%s duration=%.3fs",
+                        job_id,
+                        video_id,
+                        time.perf_counter() - t_c0_tr,
+                    )
+
+                    planned_windows = compute_chunk_windows(known_video_dur, chunk_dur, chunk_overlap)
+                    incremental_coordinator = IncrementalMomentCoordinator(
+                        video_id=video_id,
+                        total_chunks=len(planned_windows),
+                        requested_count=requested_count,
+                        video_duration=known_video_dur,
+                    )
+                    t_c0_det = time.perf_counter()
+                    inc_snap0 = incremental_coordinator.process_chunk(priority_chunk0_out)
+                    ready0 = incremental_coordinator.pop_ready_candidates_for_render(
+                        max_new=priority_target
+                    )
+                    logger.info(
+                        "Clipping stage=chunk0_detect job_id=%s video_id=%s ready=%d duration=%.3fs",
+                        job_id,
+                        video_id,
+                        len(ready0),
+                        time.perf_counter() - t_c0_det,
+                    )
+                    if ready0:
+                        _dispatch_priority_batch(ready0)
+                    update_clipping_job(
+                        job_id,
+                        progress_percentage=22.0,
+                        incremental_progress_json=json.dumps(inc_snap0.to_dict()),
+                    )
+
+                if cancel_event.is_set() or self._shutting_down:
+                    raise TranscriptionCancelledError("Clipping job cancelled.")
+
                 t_aud0 = time.perf_counter()
                 ok, extracted_audio, extract_err = extract_audio_from_video(
                     video_path=video_path,
@@ -286,65 +458,41 @@ class ClippingWorker:
                 update_clipping_job(
                     job_id,
                     current_stage="transcribing",
-                    progress_percentage=15.0,
+                    progress_percentage=25.0 if priority_chunk0_out else 15.0,
                 )
                 t_tr0 = time.perf_counter()
 
                 audio_dur = get_audio_duration_seconds(extracted_audio)
-                if audio_dur > settings.transcription_chunk_duration_seconds:
-                    early_lock = threading.Lock()
-
+                if audio_dur > chunk_dur:
                     def _on_chunks_planned(total_chunks: int) -> None:
                         nonlocal incremental_coordinator
-                        incremental_coordinator = IncrementalMomentCoordinator(
-                            video_id=video_id,
-                            total_chunks=total_chunks,
-                            requested_count=requested_count,
-                            video_duration=float(video.get("duration_seconds") or audio_dur),
-                        )
+                        if incremental_coordinator is None:
+                            incremental_coordinator = IncrementalMomentCoordinator(
+                                video_id=video_id,
+                                total_chunks=total_chunks,
+                                requested_count=requested_count,
+                                video_duration=float(video.get("duration_seconds") or audio_dur),
+                            )
 
                     def _on_chunk_completed(chunk_out: ChunkTranscriptionOutput) -> None:
-                        nonlocal render_job_id
                         coord = incremental_coordinator
                         if coord is None:
                             return
+                        _register_chunk_live_segments(chunk_out)
                         inc_snap = coord.process_chunk(chunk_out)
-                        ready_cands = coord.pop_ready_candidates_for_render(
-                            max_new=min(3, requested_count)
-                        )
-                        if ready_cands:
-                            with early_lock:
-                                items_payload = [
-                                    {
-                                        "id": str(uuid.uuid4()),
-                                        "candidate_id": c.candidate_id,
-                                        "start_time": c.start_time,
-                                        "end_time": c.end_time,
-                                    }
-                                    for c in ready_cands
-                                ]
-                                if not render_job_id or not get_render_job(render_job_id):
-                                    render_job_id = str(uuid.uuid4())
-                                    create_render_job(
-                                        job_id=render_job_id,
-                                        video_id=video_id,
-                                        items=items_payload,
-                                        request_config_json=json.dumps(render_cfg),
-                                    )
-                                else:
-                                    append_render_job_items(render_job_id, video_id, items_payload)
-                                update_clipping_job(
-                                    job_id,
-                                    render_job_id=render_job_id,
-                                    incremental_progress_json=json.dumps(
-                                        coord.get_progress_snapshot().to_dict()
-                                    ),
-                                )
-                        else:
-                            update_clipping_job(
-                                job_id,
-                                incremental_progress_json=json.dumps(inc_snap.to_dict()),
+                        needed_priority = max(0, priority_target - priority_dispatched)
+                        if needed_priority > 0:
+                            ready_cands = coord.pop_ready_candidates_for_render(
+                                max_new=needed_priority
                             )
+                            if ready_cands:
+                                _dispatch_priority_batch(ready_cands)
+                        update_clipping_job(
+                            job_id,
+                            incremental_progress_json=json.dumps(
+                                coord.get_progress_snapshot().to_dict()
+                            ),
+                        )
 
                     def _on_chunk_progress(snap: ChunkProgressSnapshot) -> None:
                         pct = 15.0 + (snap.percentage / 100.0) * 30.0
@@ -362,6 +510,7 @@ class ClippingWorker:
                         progress_callback=_on_chunk_progress,
                         on_chunks_planned=_on_chunks_planned,
                         on_chunk_completed=_on_chunk_completed,
+                        priority_chunk_0_output=priority_chunk0_out,
                     )
                     update_clipping_job(
                         job_id,
@@ -385,6 +534,7 @@ class ClippingWorker:
                     formatted_transcript=formatted,
                     status="COMPLETED",
                 )
+                unregister_live_transcript_segments(video_id)
                 logger.info(
                     "Clipping stage=transcribing job_id=%s video_id=%s model=%s beam=%d threads=%d duration=%.3fs",
                     job_id,
@@ -450,16 +600,27 @@ class ClippingWorker:
                     f"{requested_count} requested."
                 )
 
-            # Stage 4: Create or append to batch render job with mandatory 9:16 + burned-in subtitles
+            # Wait for any active priority render threads before appending remaining clips
+            for t_pr in priority_render_threads:
+                t_pr.join(timeout=300.0)
+
+            # Stage 4: Create or append deduplicated remaining clips to batch render job
+            existing_render_cids = (
+                {it["candidate_id"] for it in list_render_job_items(render_job_id)}
+                if render_job_id and get_render_job(render_job_id)
+                else set()
+            )
+            remaining_clips = [c for c in selected_clips if c.candidate_id not in existing_render_cids]
+            base_render_idx = len(existing_render_cids)
             render_items_payload = [
                 {
                     "id": str(uuid.uuid4()),
                     "candidate_id": cand.candidate_id,
-                    "item_index": idx,
+                    "item_index": base_render_idx + idx,
                     "start_time": cand.start_time,
                     "end_time": cand.end_time,
                 }
-                for idx, cand in enumerate(selected_clips)
+                for idx, cand in enumerate(remaining_clips)
             ]
             if not render_job_id or not get_render_job(render_job_id):
                 render_job_id = str(uuid.uuid4())
@@ -469,7 +630,7 @@ class ClippingWorker:
                     items=render_items_payload,
                     request_config_json=json.dumps(render_cfg),
                 )
-            else:
+            elif render_items_payload:
                 append_render_job_items(render_job_id, video_id, render_items_payload)
 
             update_clipping_job(
@@ -575,10 +736,15 @@ class ClippingWorker:
                 set_completed=True,
             )
         finally:
+            unregister_live_transcript_segments(video_id)
             if temp_audio_path.exists():
                 temp_audio_path.unlink(missing_ok=True)
             if extracted_audio and extracted_audio.exists():
                 extracted_audio.unlink(missing_ok=True)
+            if chunk0_audio_path.exists():
+                chunk0_audio_path.unlink(missing_ok=True)
+            if extracted_chunk0 and extracted_chunk0.exists():
+                extracted_chunk0.unlink(missing_ok=True)
 
 
 _clipping_worker = ClippingWorker()

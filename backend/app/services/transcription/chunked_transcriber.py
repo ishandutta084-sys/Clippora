@@ -73,6 +73,7 @@ def transcribe_audio_chunked(
     progress_callback: Optional[Callable[[ChunkProgressSnapshot], None]] = None,
     on_chunks_planned: Optional[Callable[[int], None]] = None,
     on_chunk_completed: Optional[Callable[[ChunkTranscriptionOutput], None]] = None,
+    priority_chunk_0_output: Optional[ChunkTranscriptionOutput] = None,
 ) -> tuple[TranscriptionResult, ChunkProgressSnapshot]:
     """
     Transcribe a validated 16 kHz mono WAV file using chunked bounded parallelism.
@@ -192,29 +193,25 @@ def transcribe_audio_chunked(
                 with state_lock:
                     active_indices.discard(chunk.chunk_index)
 
-        workers = min(eff_concurrency, total_chunks)
-        with ThreadPoolExecutor(
-            max_workers=workers,
-            thread_name_prefix=f"clippora-chunk-{job_id[:8]}",
-        ) as executor:
-            future_map: Dict[Future[ChunkTranscriptionOutput], AudioChunk] = {
-                executor.submit(_run_chunk, ch): ch for ch in chunks
-            }
-            for fut in as_completed(future_map):
-                ch = future_map[fut]
-                if cancel_event is not None and cancel_event.is_set():
-                    for pending in future_map:
-                        pending.cancel()
-                    _emit_progress("cancelled")
-                    raise TranscriptionCancelledError("Transcription cancelled during processing.")
+        remaining_chunks: List[AudioChunk] = list(chunks)
+
+        # Phase 9.2: Prioritize Chunk 0 (reuse if pre-transcribed, otherwise run first)
+        if remaining_chunks and remaining_chunks[0].chunk_index == 0:
+            chunk_0 = remaining_chunks.pop(0)
+            if priority_chunk_0_output is not None:
+                with state_lock:
+                    outputs.append(priority_chunk_0_output)
+                    completed_count += 1
+                _emit_progress("processing")
+            else:
                 try:
-                    out = fut.result()
+                    out0 = _run_chunk(chunk_0)
                     with state_lock:
-                        outputs.append(out)
+                        outputs.append(out0)
                         completed_count += 1
                     if on_chunk_completed is not None:
                         try:
-                            on_chunk_completed(out)
+                            on_chunk_completed(out0)
                         except Exception:
                             logger.exception("on_chunk_completed callback error for job %s", job_id)
                     _emit_progress("processing")
@@ -224,8 +221,44 @@ def transcribe_audio_chunked(
                 except Exception as exc:
                     with state_lock:
                         failed_count += 1
-                        chunk_errors.append(f"chunk {ch.chunk_index}: {exc}")
+                        chunk_errors.append(f"chunk {chunk_0.chunk_index}: {exc}")
                     _emit_progress("processing")
+
+        workers = min(eff_concurrency, max(1, len(remaining_chunks)))
+        if remaining_chunks:
+            with ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix=f"clippora-chunk-{job_id[:8]}",
+            ) as executor:
+                future_map: Dict[Future[ChunkTranscriptionOutput], AudioChunk] = {
+                    executor.submit(_run_chunk, ch): ch for ch in remaining_chunks
+                }
+                for fut in as_completed(future_map):
+                    ch = future_map[fut]
+                    if cancel_event is not None and cancel_event.is_set():
+                        for pending in future_map:
+                            pending.cancel()
+                        _emit_progress("cancelled")
+                        raise TranscriptionCancelledError("Transcription cancelled during processing.")
+                    try:
+                        out = fut.result()
+                        with state_lock:
+                            outputs.append(out)
+                            completed_count += 1
+                        if on_chunk_completed is not None:
+                            try:
+                                on_chunk_completed(out)
+                            except Exception:
+                                logger.exception("on_chunk_completed callback error for job %s", job_id)
+                        _emit_progress("processing")
+                    except TranscriptionCancelledError:
+                        _emit_progress("cancelled")
+                        raise
+                    except Exception as exc:
+                        with state_lock:
+                            failed_count += 1
+                            chunk_errors.append(f"chunk {ch.chunk_index}: {exc}")
+                        _emit_progress("processing")
 
         if failed_count > 0 or len(outputs) != total_chunks:
             final_snap = _emit_progress("failed")

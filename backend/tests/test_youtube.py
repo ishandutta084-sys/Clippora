@@ -266,7 +266,7 @@ def test_full_ingestion_pipeline():
                 "file_path": output_path,
             }
 
-        with patch("app.api.routes.videos.download_youtube_video", side_effect=mock_download):
+        with patch("app.services.youtube_ingestion_service.download_youtube_video", side_effect=mock_download):
             req = YouTubeIngestRequest(
                 url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 confirm_rights=True,
@@ -331,8 +331,8 @@ def test_pipeline_downstream_failure_resilience():
             }
 
         # Simulate metadata extraction failure
-        with patch("app.api.routes.videos.download_youtube_video", side_effect=mock_download), \
-             patch("app.api.routes.videos.extract_video_metadata", return_value=(False, None, "Simulated ffprobe crash")):
+        with patch("app.services.youtube_ingestion_service.download_youtube_video", side_effect=mock_download), \
+             patch("app.services.youtube_ingestion_service.extract_video_metadata", return_value=(False, None, "Simulated ffprobe crash")):
             
             req = YouTubeIngestRequest(
                 url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",

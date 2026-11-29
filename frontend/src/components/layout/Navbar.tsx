@@ -2,22 +2,24 @@ import { useState, useEffect } from 'react'
 import { Scissors, Menu, X, ArrowRight } from 'lucide-react'
 import { Button } from '../ui/Button'
 import { Container } from '../ui/Container'
+import { useLandingSectionNavigation } from '../../hooks/useLandingSectionNavigation'
 
 interface NavLink {
   label: string
-  href: string
+  sectionId: string
 }
 
 const navLinks: NavLink[] = [
-  { label: 'Product', href: '#product' },
-  { label: 'Features', href: '#features' },
-  { label: 'How It Works', href: '#how-it-works' },
-  { label: 'FAQ', href: '#faq' },
+  { label: 'Product', sectionId: 'clippora-studio' },
+  { label: 'Features', sectionId: 'features' },
+  { label: 'How It Works', sectionId: 'how-it-works' },
+  { label: 'FAQ', sectionId: 'faq' },
 ]
 
 export const Navbar = () => {
   const [isOpen, setIsOpen] = useState(false)
   const [isScrolled, setIsScrolled] = useState(false)
+  const navigateToLandingSection = useLandingSectionNavigation()
 
   useEffect(() => {
     const handleScroll = () => {
@@ -59,7 +61,11 @@ export const Navbar = () => {
             {navLinks.map((link) => (
               <a
                 key={link.label}
-                href={link.href}
+                href={`/#${link.sectionId}`}
+                onClick={(event) => {
+                  event.preventDefault()
+                  navigateToLandingSection(link.sectionId)
+                }}
                 className="text-sm font-bold text-[#0A0A0A] hover:text-[#FF2E63] transition-colors duration-150 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF2E63] rounded"
               >
                 {link.label}
@@ -79,9 +85,7 @@ export const Navbar = () => {
               size="small"
               variant="primary"
               className="rounded-lg gap-1.5 group"
-              onClick={() =>
-                document.getElementById('clippora-studio')?.scrollIntoView({ behavior: 'smooth' })
-              }
+              onClick={() => navigateToLandingSection('clippora-studio')}
             >
               <span>Get Started</span>
               <ArrowRight className="w-3.5 h-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
@@ -107,8 +111,12 @@ export const Navbar = () => {
               {navLinks.map((link) => (
                 <a
                   key={link.label}
-                  href={link.href}
-                  onClick={() => setIsOpen(false)}
+                  href={`/#${link.sectionId}`}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    setIsOpen(false)
+                    navigateToLandingSection(link.sectionId)
+                  }}
                   className="px-3 py-2 text-base font-bold text-[#0A0A0A] hover:text-white hover:bg-[#0A0A0A] rounded-lg transition-colors border border-transparent hover:border-[#0A0A0A]"
                 >
                   {link.label}
@@ -128,7 +136,7 @@ export const Navbar = () => {
                   className="w-full justify-center rounded-lg"
                   onClick={() => {
                     setIsOpen(false)
-                    document.getElementById('clippora-studio')?.scrollIntoView({ behavior: 'smooth' })
+                    navigateToLandingSection('clippora-studio')
                   }}
                 >
                   Get Started

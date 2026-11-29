@@ -575,6 +575,34 @@ def init_db() -> None:
             WHERE status IN ('queued', 'processing');
             """
         )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS youtube_ingestion_jobs (
+                id TEXT PRIMARY KEY,
+                canonical_url TEXT NOT NULL UNIQUE,
+                video_id TEXT NOT NULL,
+                requested_clip_count INTEGER
+                    CHECK (requested_clip_count IS NULL OR requested_clip_count IN (10, 30, 50, 100)),
+                auto_start_clipping INTEGER NOT NULL DEFAULT 0
+                    CHECK (auto_start_clipping IN (0, 1)),
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued', 'downloading', 'ingested', 'failed', 'cancelled')),
+                downloaded_bytes INTEGER,
+                total_bytes INTEGER,
+                status_message TEXT,
+                error_message TEXT,
+                clipping_job_id TEXT REFERENCES clipping_jobs(id) ON DELETE SET NULL,
+                cancel_requested INTEGER NOT NULL DEFAULT 0
+                    CHECK (cancel_requested IN (0, 1)),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            );
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_youtube_ingestion_jobs_status ON youtube_ingestion_jobs(status);"
+        )
 
         # Safe idempotent migration for Phase 8.2B chunked transcription progress
         for tbl in ("transcription_jobs", "clipping_jobs"):
@@ -699,6 +727,38 @@ def insert_video(
         cursor.execute("SELECT * FROM videos WHERE id = ?;", (video_id,))
         row = cursor.fetchone()
         return dict(row) if row else {}
+
+
+def update_video_source_file(
+    *,
+    video_id: str,
+    original_filename: str,
+    stored_filename: str,
+    file_size: int,
+    mime_type: str,
+) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE videos SET
+                original_filename = ?,
+                stored_filename = ?,
+                file_size = ?,
+                mime_type = ?,
+                status = 'UPLOADED',
+                metadata_status = 'PENDING',
+                metadata_error = NULL,
+                thumbnail_status = 'PENDING',
+                thumbnail_filename = NULL,
+                thumbnail_error = NULL
+            WHERE id = ?;
+            """,
+            (original_filename, stored_filename, file_size, mime_type, video_id),
+        )
+        cursor.execute("SELECT * FROM videos WHERE id = ?;", (video_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
 
 
 def update_video_metadata(
@@ -1980,6 +2040,280 @@ def recover_stale_jobs() -> Dict[str, int]:
                 )
             counts[table] = cursor.rowcount
     return counts
+
+
+def create_youtube_ingestion_job(
+    *,
+    job_id: str,
+    canonical_url: str,
+    video_id: str,
+    requested_clip_count: Optional[int] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """Create one persistent job per canonical YouTube URL, or reuse its existing job."""
+    with get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM youtube_ingestion_jobs WHERE canonical_url = ?;",
+            (canonical_url,),
+        )
+        existing = cursor.fetchone()
+        if existing is not None:
+            row = dict(existing)
+            existing_count = row["requested_clip_count"]
+            if (
+                requested_clip_count is not None
+                and existing_count is not None
+                and int(existing_count) != requested_clip_count
+            ):
+                raise ValueError(
+                    "This YouTube video already has an ingestion job with a different clip count."
+                )
+            if requested_clip_count is not None and existing_count is None:
+                cursor.execute(
+                    """
+                    UPDATE youtube_ingestion_jobs
+                    SET requested_clip_count = ?, auto_start_clipping = 1,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?;
+                    """,
+                    (requested_clip_count, row["id"]),
+                )
+                cursor.execute(
+                    "SELECT * FROM youtube_ingestion_jobs WHERE id = ?;",
+                    (row["id"],),
+                )
+                updated = cursor.fetchone()
+                return dict(updated), False
+            return row, False
+
+        cursor.execute(
+            """
+            INSERT INTO youtube_ingestion_jobs (
+                id, canonical_url, video_id, requested_clip_count,
+                auto_start_clipping, status, status_message
+            )
+            VALUES (?, ?, ?, ?, ?, 'queued', 'Preparing YouTube video.');
+            """,
+            (
+                job_id,
+                canonical_url,
+                video_id,
+                requested_clip_count,
+                1 if requested_clip_count is not None else 0,
+            ),
+        )
+        cursor.execute(
+            "SELECT * FROM youtube_ingestion_jobs WHERE id = ?;",
+            (job_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row), True
+
+
+def get_youtube_ingestion_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM youtube_ingestion_jobs WHERE id = ?;",
+            (job_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def list_pending_youtube_ingestion_jobs() -> List[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM youtube_ingestion_jobs
+            WHERE status = 'queued'
+               OR (
+                    status = 'ingested'
+                    AND auto_start_clipping = 1
+                    AND clipping_job_id IS NULL
+                    AND error_message IS NULL
+               )
+            ORDER BY created_at ASC;
+            """
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def update_youtube_ingestion_job(
+    job_id: str,
+    *,
+    status: Optional[str] = None,
+    downloaded_bytes: Optional[int] = None,
+    total_bytes: Optional[int] = None,
+    status_message: Optional[str] = None,
+    error_message: Optional[str] = None,
+    clipping_job_id: Optional[str] = None,
+    cancel_requested: Optional[bool] = None,
+    clear_progress: bool = False,
+    clear_error: bool = False,
+    set_completed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    completed_sql = ", completed_at = CURRENT_TIMESTAMP" if set_completed else ""
+    completed_clear_sql = (
+        ", completed_at = NULL"
+        if status in ("queued", "downloading")
+        else ""
+    )
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""
+            UPDATE youtube_ingestion_jobs SET
+                status = COALESCE(?, status),
+                downloaded_bytes = {"NULL" if clear_progress else "COALESCE(?, downloaded_bytes)"},
+                total_bytes = {"NULL" if clear_progress else "COALESCE(?, total_bytes)"},
+                status_message = ?,
+                error_message = {"NULL" if clear_error else "COALESCE(?, error_message)"},
+                clipping_job_id = COALESCE(?, clipping_job_id),
+                cancel_requested = COALESCE(?, cancel_requested),
+                updated_at = CURRENT_TIMESTAMP
+                {completed_sql}
+                {completed_clear_sql}
+            WHERE id = ?;
+            """,
+            (
+                status,
+                *(() if clear_progress else (downloaded_bytes, total_bytes)),
+                status_message,
+                *(() if clear_error else (error_message,)),
+                clipping_job_id,
+                None if cancel_requested is None else (1 if cancel_requested else 0),
+                job_id,
+            ),
+        )
+        cursor.execute(
+            "SELECT * FROM youtube_ingestion_jobs WHERE id = ?;",
+            (job_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def request_youtube_ingestion_cancellation(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE youtube_ingestion_jobs SET
+                status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
+                status_message = CASE
+                    WHEN status = 'queued' THEN 'Ingestion cancelled.'
+                    WHEN status = 'downloading' THEN 'Cancelling YouTube download.'
+                    ELSE status_message
+                END,
+                cancel_requested = 1,
+                completed_at = CASE WHEN status = 'queued' THEN CURRENT_TIMESTAMP ELSE completed_at END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status IN ('queued', 'downloading');
+            """,
+            (job_id,),
+        )
+        cursor.execute(
+            "SELECT * FROM youtube_ingestion_jobs WHERE id = ?;",
+            (job_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def finish_youtube_ingestion_cancellation(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE youtube_ingestion_jobs SET
+                status = 'cancelled',
+                status_message = 'Ingestion cancelled.',
+                downloaded_bytes = NULL,
+                total_bytes = NULL,
+                completed_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'downloading' AND cancel_requested = 1;
+            """,
+            (job_id,),
+        )
+        if cursor.rowcount == 0:
+            return None
+        cursor.execute(
+            "SELECT * FROM youtube_ingestion_jobs WHERE id = ?;",
+            (job_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def retry_youtube_ingestion_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE youtube_ingestion_jobs SET
+                status = 'queued',
+                downloaded_bytes = NULL,
+                total_bytes = NULL,
+                status_message = 'Preparing YouTube video.',
+                error_message = NULL,
+                cancel_requested = 0,
+                completed_at = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status IN ('failed', 'cancelled');
+            """,
+            (job_id,),
+        )
+        cursor.execute(
+            "SELECT * FROM youtube_ingestion_jobs WHERE id = ?;",
+            (job_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def recover_stale_youtube_ingestion_jobs() -> int:
+    """Requeue downloads interrupted by a server restart and honor saved cancellation requests."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE youtube_ingestion_jobs SET
+                status = CASE WHEN cancel_requested = 1 THEN 'cancelled' ELSE 'queued' END,
+                status_message = CASE
+                    WHEN cancel_requested = 1 THEN 'Ingestion cancelled.'
+                    ELSE 'Resuming YouTube download after server restart.'
+                END,
+                downloaded_bytes = NULL,
+                total_bytes = NULL,
+                completed_at = CASE
+                    WHEN cancel_requested = 1 THEN CURRENT_TIMESTAMP
+                    ELSE NULL
+                END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE status = 'downloading';
+            """
+        )
+        return cursor.rowcount
+
+
+def get_clipping_job_for_video(video_id: str) -> Optional[Dict[str, Any]]:
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT * FROM clipping_jobs
+            WHERE video_id = ?
+            ORDER BY created_at DESC
+            LIMIT 1;
+            """,
+            (video_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
 
 
 def list_render_job_items(job_id: str) -> List[Dict[str, Any]]:

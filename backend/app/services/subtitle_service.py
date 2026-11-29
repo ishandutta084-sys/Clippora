@@ -14,6 +14,7 @@ interval proportionally by character count rather than exact word-level speech t
 import logging
 import math
 import re
+import threading
 import uuid
 from enum import Enum
 from pathlib import Path
@@ -30,6 +31,40 @@ from app.db.database import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Thread-safe in-memory live segment registry for Phase 9.2 direct segment-to-render
+# priority subtitles before full-video SQLite transcript persistence completes.
+_LIVE_SEGMENTS_LOCK = threading.RLock()
+_LIVE_SEGMENTS_BY_VIDEO: Dict[str, List[Dict[str, Any]]] = {}
+
+
+def register_live_transcript_segments(video_id: str, segments: Sequence[Dict[str, Any]]) -> None:
+    """Register or merge timestamped global transcript segments for live priority rendering."""
+    if not video_id:
+        return
+    with _LIVE_SEGMENTS_LOCK:
+        existing = list(_LIVE_SEGMENTS_BY_VIDEO.get(video_id, []))
+        seen = {(round(float(s["start_time"]), 3), round(float(s["end_time"]), 3), str(s["text"]).strip()) for s in existing}
+        for seg in segments:
+            key = (round(float(seg["start_time"]), 3), round(float(seg["end_time"]), 3), str(seg["text"]).strip())
+            if key not in seen:
+                seen.add(key)
+                existing.append(dict(seg))
+        existing.sort(key=lambda s: (float(s["start_time"]), float(s["end_time"])))
+        _LIVE_SEGMENTS_BY_VIDEO[video_id] = existing
+
+
+def get_live_transcript_segments(video_id: str) -> Optional[List[Dict[str, Any]]]:
+    """Return a copy of live in-memory segments for ``video_id``, if registered."""
+    with _LIVE_SEGMENTS_LOCK:
+        segs = _LIVE_SEGMENTS_BY_VIDEO.get(video_id)
+        return list(segs) if segs else None
+
+
+def unregister_live_transcript_segments(video_id: str) -> None:
+    """Release live in-memory segments once full transcript persistence is complete."""
+    with _LIVE_SEGMENTS_LOCK:
+        _LIVE_SEGMENTS_BY_VIDEO.pop(video_id, None)
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +128,7 @@ class SubtitleGenerationResult(BaseModel):
 
     subtitle_id: str
     clip_id: str
-    transcript_id: str
+    transcript_id: Optional[str] = None
     subtitle_format: SubtitleFormat
     stored_filename: str
     output_path: Path
@@ -449,16 +484,21 @@ def generate_subtitles_for_clip(
         raise SubtitleGenerationError(f"Clip '{clip_id}' has invalid actual_duration ({actual_dur}).")
 
     transcript = get_transcript_with_segments(clip_record["video_id"])
-    if not transcript:
-        raise SubtitleTranscriptNotFoundError(
-            f"No transcript found for video '{clip_record['video_id']}'."
-        )
-
-    segments = transcript.get("segments") or []
-    if not segments:
-        raise EmptyTranscriptError(
-            f"Transcript '{transcript['id']}' contains no segments."
-        )
+    transcript_id: Optional[str] = None
+    if transcript:
+        transcript_id = transcript["id"]
+        segments = transcript.get("segments") or []
+        if not segments:
+            raise EmptyTranscriptError(
+                f"Transcript '{transcript['id']}' contains no segments."
+            )
+    else:
+        live_segments = get_live_transcript_segments(clip_record["video_id"])
+        if not live_segments:
+            raise SubtitleTranscriptNotFoundError(
+                f"No transcript found for video '{clip_record['video_id']}'."
+            )
+        segments = live_segments
 
     cues = build_synchronized_cues(
         segments=segments,
@@ -486,7 +526,7 @@ def generate_subtitles_for_clip(
     sub_row = create_subtitle_record(
         subtitle_id=subtitle_id,
         clip_id=clip_id,
-        transcript_id=transcript["id"],
+        transcript_id=transcript_id,
         subtitle_format=fmt.value,
         status="PENDING",
     )
@@ -527,7 +567,7 @@ def generate_subtitles_for_clip(
     return SubtitleGenerationResult(
         subtitle_id=subtitle_id,
         clip_id=clip_id,
-        transcript_id=transcript["id"],
+        transcript_id=transcript_id,
         subtitle_format=fmt,
         stored_filename=filename,
         output_path=output_path,

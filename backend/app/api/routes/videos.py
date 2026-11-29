@@ -1,7 +1,8 @@
 import math
 import uuid
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from threading import Event
+from typing import Callable, Dict, Any, Optional, List
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -14,6 +15,11 @@ from app.db.database import (
     list_videos,
     delete_video_by_id,
     get_storage_db_stats,
+    create_youtube_ingestion_job,
+    get_youtube_ingestion_job,
+    retry_youtube_ingestion_job,
+    request_youtube_ingestion_cancellation,
+    update_youtube_ingestion_job,
 )
 from app.services.storage import (
     InvalidStorageKeyError,
@@ -23,7 +29,8 @@ from app.services.storage import (
 )
 from app.services.video_metadata import extract_video_metadata
 from app.services.thumbnail_service import generate_video_thumbnail
-from app.services.youtube_service import validate_youtube_url, download_youtube_video
+from app.services.youtube_service import validate_youtube_url
+from app.services.youtube_ingestion_service import perform_youtube_ingestion
 
 router = APIRouter(prefix="/api/videos", tags=["videos"])
 
@@ -79,6 +86,7 @@ class VideoUploadResponse(BaseModel):
 class YouTubeIngestRequest(BaseModel):
     url: str
     confirm_rights: bool = False
+    requested_clip_count: Optional[int] = None
 
 
 class YouTubeIngestResponse(BaseModel):
@@ -97,6 +105,45 @@ class YouTubeIngestResponse(BaseModel):
     thumbnail_status: str
     thumbnail_url: Optional[str] = None
     thumbnail_error: Optional[str] = None
+
+
+class YouTubeIngestionJobResponse(BaseModel):
+    job_id: str
+    status: str
+    status_message: Optional[str] = None
+    downloaded_bytes: Optional[int] = None
+    total_bytes: Optional[int] = None
+    progress_percentage: Optional[float] = None
+    error_message: Optional[str] = None
+    video_id: Optional[str] = None
+    clipping_job_id: Optional[str] = None
+    requested_clip_count: Optional[int] = None
+    created_at: str
+    updated_at: str
+
+
+async def ingest_youtube_video(
+    payload: YouTubeIngestRequest,
+    *,
+    video_id: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    cancel_event: Optional[Event] = None,
+) -> Dict[str, Any]:
+    if not payload.confirm_rights:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You must confirm that you have the necessary rights or permission to process this video content.",
+        )
+    try:
+        canonical_url, _ = validate_youtube_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    return perform_youtube_ingestion(
+        canonical_url=canonical_url,
+        video_id=video_id or str(uuid.uuid4()),
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+    )
 
 
 class VideoDetailsResponse(BaseModel):
@@ -376,176 +423,163 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
 
 @router.post(
     "/youtube",
-    response_model=YouTubeIngestResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Ingest a YouTube video by URL",
-    description="Validates a YouTube URL, confirms caller rights, downloads the video as MP4, records it in the database, extracts metadata, and generates a thumbnail.",
+    response_model=YouTubeIngestionJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue YouTube video ingestion",
 )
-async def ingest_youtube_video(payload: YouTubeIngestRequest) -> Dict[str, Any]:
+def submit_youtube_ingestion_job(
+    payload: YouTubeIngestRequest,
+) -> Dict[str, Any]:
     if not payload.confirm_rights:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You must confirm that you have the necessary rights or permission to process this video content.",
         )
+    if payload.requested_clip_count is not None and payload.requested_clip_count not in {
+        10,
+        30,
+        50,
+        100,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="requested_clip_count must be one of [10, 30, 50, 100].",
+        )
 
     try:
         canonical_url, _ = validate_youtube_url(payload.url)
-    except ValueError as e:
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
+            detail=str(exc),
         )
 
-    video_id = str(uuid.uuid4())
-    stored_filename = f"{video_id}.mp4"
-    storage = get_storage_backend()
-    target_path = storage.get_local_path(build_video_key(stored_filename))
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-
     try:
-        download_info = download_youtube_video(
+        job, _ = create_youtube_ingestion_job(
+            job_id=str(uuid.uuid4()),
             canonical_url=canonical_url,
-            output_path=target_path,
-            max_duration=settings.youtube_max_duration_seconds,
-            max_size_bytes=settings.youtube_max_size_bytes,
-            timeout=settings.youtube_download_timeout_seconds,
-            retries=settings.youtube_retry_count,
+            video_id=str(uuid.uuid4()),
+            requested_clip_count=payload.requested_clip_count,
         )
-    except ValueError as e:
-        target_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        )
-    except Exception as e:
-        target_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to download YouTube video: {str(e)}",
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+
+    if job["status"] in ("queued", "ingested"):
+        from app.services.workers import (
+            WorkerQueueFullError,
+            WorkerUnavailableError,
+            get_worker_dispatcher,
         )
 
-    original_title = download_info.get("raw_title") or download_info.get("title") or "YouTube Video"
-    original_filename = f"{download_info.get('title', 'youtube_video')}.mp4"
-    total_bytes = download_info["file_size"]
-    content_type = "video/mp4"
-
-    # Insert baseline database record
-    try:
-        insert_video(
-            video_id=video_id,
-            original_filename=original_filename,
-            stored_filename=stored_filename,
-            file_size=total_bytes,
-            mime_type=content_type,
-            status="UPLOADED",
-            metadata_status="PENDING",
-            thumbnail_status="PENDING",
-        )
-    except Exception as e:
-        target_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record video in database: {str(e)}",
-        )
-
-    # Extract metadata
-    metadata_status_val = "PENDING"
-    extracted_metadata = None
-    metadata_error = None
-
-    try:
-        success, meta_dict, err_msg = extract_video_metadata(
-            target_path, timeout=settings.ffprobe_timeout_seconds
-        )
-        if success and meta_dict:
-            metadata_status_val = "COMPLETED"
-            extracted_metadata = meta_dict
-            update_video_metadata(
-                video_id=video_id,
-                metadata_status=metadata_status_val,
-                metadata=meta_dict,
+        try:
+            get_worker_dispatcher().dispatch_youtube_ingestion_job(job["id"])
+        except WorkerQueueFullError:
+            pass
+        except WorkerUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
             )
-        else:
-            metadata_status_val = "FAILED"
-            metadata_error = err_msg or "Unknown error during metadata extraction."
-            update_video_metadata(
-                video_id=video_id,
-                metadata_status=metadata_status_val,
-                error=metadata_error,
-            )
-    except Exception as e:
-        metadata_status_val = "FAILED"
-        metadata_error = f"Metadata extraction failed: {str(e)}"
-        update_video_metadata(
-            video_id=video_id,
-            metadata_status=metadata_status_val,
-            error=metadata_error,
-        )
 
-    # Generate thumbnail
-    thumbnail_status_val = "PENDING"
-    thumbnail_url_val = None
-    thumbnail_error_val = None
-    thumbnail_filename = f"{video_id}.jpg"
-    dest_thumbnail_path = storage.get_local_path(build_thumbnail_key(thumbnail_filename))
-    dest_thumbnail_path.parent.mkdir(parents=True, exist_ok=True)
+    return build_youtube_ingestion_job_payload(job)
 
-    try:
-        duration = extracted_metadata.get("duration_seconds") if extracted_metadata else download_info.get("duration")
-        thumb_ok, thumb_err = generate_video_thumbnail(
-            video_path=target_path,
-            duration=duration,
-            dest_path=dest_thumbnail_path,
-            timeout=settings.ffmpeg_timeout_seconds,
-        )
-        if thumb_ok:
-            thumbnail_status_val = "COMPLETED"
-            thumbnail_url_val = f"/api/videos/{video_id}/thumbnail"
-            update_video_thumbnail(
-                video_id=video_id,
-                thumbnail_status=thumbnail_status_val,
-                thumbnail_filename=thumbnail_filename,
-            )
-        else:
-            thumbnail_status_val = "FAILED"
-            thumbnail_error_val = thumb_err or "Thumbnail extraction failed."
-            update_video_thumbnail(
-                video_id=video_id,
-                thumbnail_status=thumbnail_status_val,
-                error=thumbnail_error_val,
-            )
-    except Exception as e:
-        thumbnail_status_val = "FAILED"
-        thumbnail_error_val = f"Thumbnail generation error: {str(e)}"
-        update_video_thumbnail(
-            video_id=video_id,
-            thumbnail_status=thumbnail_status_val,
-            error=thumbnail_error_val,
-        )
 
-    resolved_duration = None
-    if extracted_metadata and extracted_metadata.get("duration_seconds") is not None:
-        resolved_duration = extracted_metadata.get("duration_seconds")
-    elif download_info.get("duration") is not None:
-        resolved_duration = float(download_info.get("duration"))
-
+def build_youtube_ingestion_job_payload(
+    job: Dict[str, Any],
+) -> Dict[str, Any]:
+    downloaded = job.get("downloaded_bytes")
+    total = job.get("total_bytes")
+    percentage = (
+        round((downloaded / total) * 100, 1)
+        if downloaded is not None and total and total > 0
+        else None
+    )
+    is_ingested = job["status"] == "ingested"
     return {
-        "status": "SUCCESS",
-        "video_id": video_id,
-        "original_title": original_title,
-        "original_filename": original_filename,
-        "downloaded_filename": stored_filename,
-        "file_size": total_bytes,
-        "duration": resolved_duration,
-        "mime_type": content_type,
-        "processing_status": "UPLOADED",
-        "metadata_status": metadata_status_val,
-        "metadata": extracted_metadata,
-        "metadata_error": metadata_error,
-        "thumbnail_status": thumbnail_status_val,
-        "thumbnail_url": thumbnail_url_val,
-        "thumbnail_error": thumbnail_error_val,
+        "job_id": job["id"],
+        "status": job["status"].upper(),
+        "status_message": job.get("status_message"),
+        "downloaded_bytes": downloaded,
+        "total_bytes": total,
+        "progress_percentage": percentage,
+        "error_message": job.get("error_message"),
+        "video_id": job["video_id"] if is_ingested else None,
+        "clipping_job_id": job.get("clipping_job_id"),
+        "requested_clip_count": job.get("requested_clip_count"),
+        "created_at": str(job["created_at"]),
+        "updated_at": str(job["updated_at"]),
     }
+
+
+@router.get(
+    "/youtube/jobs/{job_id}",
+    response_model=YouTubeIngestionJobResponse,
+    status_code=status.HTTP_200_OK,
+)
+def get_youtube_ingestion_job_endpoint(job_id: str) -> Dict[str, Any]:
+    job = get_youtube_ingestion_job(job_id)
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"YouTube ingestion job '{job_id}' not found.",
+        )
+    return build_youtube_ingestion_job_payload(job)
+
+
+@router.post(
+    "/youtube/jobs/{job_id}/retry",
+    response_model=YouTubeIngestionJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def retry_youtube_ingestion_job_endpoint(job_id: str) -> Dict[str, Any]:
+    job = get_youtube_ingestion_job(job_id)
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ingestion job not found.")
+    if job["status"] == "ingested" and job["auto_start_clipping"] and not job["clipping_job_id"]:
+        job = update_youtube_ingestion_job(
+            job_id,
+            status_message="Starting clipping.",
+            clear_error=True,
+        )
+    else:
+        job = retry_youtube_ingestion_job(job_id)
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only failed or cancelled ingestion jobs can be retried.",
+        )
+    from app.services.workers import (
+        WorkerQueueFullError,
+        WorkerUnavailableError,
+        get_worker_dispatcher,
+    )
+
+    try:
+        get_worker_dispatcher().dispatch_youtube_ingestion_job(job_id)
+    except WorkerQueueFullError:
+        pass
+    except WorkerUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    return build_youtube_ingestion_job_payload(job)
+
+
+@router.post(
+    "/youtube/jobs/{job_id}/cancel",
+    response_model=YouTubeIngestionJobResponse,
+    status_code=status.HTTP_200_OK,
+)
+def cancel_youtube_ingestion_job_endpoint(job_id: str) -> Dict[str, Any]:
+    job = request_youtube_ingestion_cancellation(job_id)
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ingestion job not found.")
+    if job["status"] == "downloading":
+        from app.services.workers import get_worker_dispatcher
+
+        get_worker_dispatcher().cancel_job("youtube_ingestion", job_id)
+    return build_youtube_ingestion_job_payload(job)
 
 
 # =========================================================================

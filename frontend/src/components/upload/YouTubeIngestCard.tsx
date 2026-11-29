@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   AlertCircle,
@@ -9,38 +9,118 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { videoService } from '../../services/videoService'
-import type { YouTubeIngestResponse } from '../../types/api'
-import { formatDuration } from '../../utils/formatters'
-import { formatBytes, validateYouTubeUrlInput } from '../../utils/uploadValidation'
+import { ApiError } from '../../services/apiClient'
+import { useJobPolling } from '../../hooks/useJobPolling'
+import type { YouTubeIngestionJobResponse } from '../../types/api'
+import { validateYouTubeUrlInput } from '../../utils/uploadValidation'
+
+const INGESTION_STORAGE_KEY = 'clippora_active_youtube_ingestion_job'
+
+function readPersistedJobId(): string | null {
+  try {
+    return window.localStorage.getItem(INGESTION_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+function persistJobId(jobId: string | null): void {
+  try {
+    if (jobId) {
+      window.localStorage.setItem(INGESTION_STORAGE_KEY, jobId)
+    } else {
+      window.localStorage.removeItem(INGESTION_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export type YouTubeIngestStatus =
   | 'idle'
   | 'validating'
   | 'submitting'
+  | 'downloading'
   | 'completed'
   | 'failed'
 
 export interface YouTubeIngestCardProps {
-  onSuccess?: (response: YouTubeIngestResponse) => void
+  onSuccess?: (videoId: string) => void
 }
 
 export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
   const [url, setUrl] = useState('')
   const [confirmRights, setConfirmRights] = useState(false)
-  const [status, setStatus] = useState<YouTubeIngestStatus>('idle')
+  const [jobId, setJobId] = useState<string | null>(() => readPersistedJobId())
+  const [job, setJob] = useState<YouTubeIngestionJobResponse | null>(null)
+  const [status, setStatus] = useState<YouTubeIngestStatus>(() =>
+    readPersistedJobId() ? 'submitting' : 'idle'
+  )
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [result, setResult] = useState<YouTubeIngestResponse | null>(null)
+  const [isRetrying, setIsRetrying] = useState(false)
+  const [isCancelling, setIsCancelling] = useState(false)
 
-  const isBusy = status === 'validating' || status === 'submitting'
+  const isDownloading = status === 'downloading'
+  const isBusy = status === 'validating' || status === 'submitting' || isDownloading
+
+  const fetchJob = useCallback(
+    (id: string, signal: AbortSignal) =>
+      videoService.getYouTubeIngestionJob(id, { signal }),
+    []
+  )
+
+  const handleJobData = useCallback(
+    (data: YouTubeIngestionJobResponse) => {
+      setJob(data)
+      if (data.status === 'INGESTED') {
+        setStatus('completed')
+        setErrorMessage(null)
+        persistJobId(null)
+        setJobId(null)
+        if (data.video_id) {
+          onSuccess?.(data.video_id)
+        }
+      } else if (data.status === 'FAILED' || data.status === 'CANCELLED') {
+        setStatus('failed')
+        setErrorMessage(data.error_message ?? data.status_message ?? 'YouTube ingestion failed.')
+      } else {
+        setStatus(data.status === 'DOWNLOADING' ? 'downloading' : 'submitting')
+        setErrorMessage(null)
+      }
+    },
+    [onSuccess]
+  )
+
+  const handleJobError = useCallback((error: Error) => {
+    if (error instanceof ApiError && error.status === 404) {
+      persistJobId(null)
+      setJobId(null)
+      setJob(null)
+      setStatus('idle')
+      return
+    }
+    setErrorMessage(error.message)
+  }, [])
+
+  useJobPolling<YouTubeIngestionJobResponse>({
+    jobId,
+    enabled: Boolean(jobId) && status !== 'failed' && status !== 'completed',
+    intervalMs: 1500,
+    fetcher: fetchJob,
+    onData: handleJobData,
+    onError: handleJobError,
+  })
 
   const submitYouTube = async () => {
     if (isBusy) {
       return
     }
 
+    persistJobId(null)
+    setJobId(null)
     setStatus('validating')
     setErrorMessage(null)
-    setResult(null)
+    setJob(null)
 
     const validation = validateYouTubeUrlInput(url)
     if (!validation.valid) {
@@ -64,10 +144,21 @@ export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
         url: url.trim(),
         confirm_rights: confirmRights,
       })
-
-      setStatus('completed')
-      setResult(response)
-      onSuccess?.(response)
+      persistJobId(response.job_id)
+      setJobId(response.job_id)
+      setJob(response)
+      setStatus(
+        response.status === 'DOWNLOADING'
+          ? 'downloading'
+          : response.status === 'INGESTED'
+            ? 'completed'
+            : 'submitting'
+      )
+      if (response.status === 'INGESTED' && response.video_id) {
+        persistJobId(null)
+        setJobId(null)
+        onSuccess?.(response.video_id)
+      }
     } catch (error) {
       setStatus('failed')
       setErrorMessage(
@@ -81,6 +172,41 @@ export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     void submitYouTube()
+  }
+
+  const retryYouTube = async () => {
+    if (!jobId || isRetrying) {
+      return
+    }
+    setIsRetrying(true)
+    setErrorMessage(null)
+    try {
+      const response = await videoService.retryYouTubeIngestionJob(jobId)
+      setJob(response)
+      setStatus('submitting')
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'YouTube ingestion retry failed.'
+      )
+    } finally {
+      setIsRetrying(false)
+    }
+  }
+
+  const cancelYouTube = async () => {
+    if (!jobId || isCancelling) {
+      return
+    }
+    setIsCancelling(true)
+    try {
+      setJob(await videoService.cancelYouTubeIngestionJob(jobId))
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Failed to cancel YouTube ingestion.'
+      )
+    } finally {
+      setIsCancelling(false)
+    }
   }
 
   return (
@@ -101,7 +227,7 @@ export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
           </p>
         </div>
         <span className="px-2.5 py-1 text-xs font-mono font-bold bg-[#F5F5F5] text-[#0A0A0A] border-2 border-[#0A0A0A] rounded-md uppercase">
-          {status}
+          {job?.status ?? status}
         </span>
       </div>
 
@@ -156,7 +282,7 @@ export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
           {isBusy ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              <span>Ingesting from YouTube...</span>
+              <span>{status === 'downloading' ? 'Downloading YouTube video...' : 'Preparing YouTube video...'}</span>
             </>
           ) : (
             <>
@@ -167,16 +293,48 @@ export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
         </button>
       </form>
 
-      {/* Honest Submission State (no fake progress bar) */}
-      {status === 'submitting' && (
+      {/* Persistent job state; progress is shown only when yt-dlp provides a total. */}
+      {job && status !== 'completed' && (
         <div
           aria-live="polite"
           className="p-4 rounded-lg border-2 border-[#0A0A0A] bg-[#F5F5F5] flex items-start gap-2.5"
         >
-          <Loader2 className="w-4 h-4 animate-spin text-[#FF2E63] shrink-0 mt-0.5" aria-hidden="true" />
-          <p className="text-xs text-neutral-700 leading-relaxed">
-            Request submitted to backend. Server is validating, downloading MP4, extracting metadata, and generating a thumbnail.
-          </p>
+          {['QUEUED', 'DOWNLOADING'].includes(job.status) && (
+            <Loader2 className="w-4 h-4 animate-spin text-[#FF2E63] shrink-0 mt-0.5" aria-hidden="true" />
+          )}
+          <div className="min-w-0 flex-1">
+            <p className="text-xs text-neutral-700 leading-relaxed">
+              {job.status_message ?? 'Preparing YouTube video.'}
+            </p>
+            {job.error_message && (
+              <p className="text-xs text-[#B42318] mt-1">{job.error_message}</p>
+            )}
+            {job.progress_percentage !== null && job.progress_percentage !== undefined && (
+              <div className="mt-2">
+                <div className="flex justify-between text-[11px] font-mono font-bold">
+                  <span>Download progress</span>
+                  <span>{job.progress_percentage}%</span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuenow={job.progress_percentage}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="w-full h-2.5 bg-white border border-[#0A0A0A] rounded overflow-hidden"
+                >
+                  <div
+                    className="h-full bg-[#FF2E63]"
+                    style={{ width: `${job.progress_percentage}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+          {job.status === 'DOWNLOADING' && (
+            <button type="button" disabled={isCancelling} onClick={() => void cancelYouTube()}>
+              {isCancelling ? 'Cancelling…' : 'Cancel'}
+            </button>
+          )}
         </div>
       )}
 
@@ -196,18 +354,24 @@ export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
           {!isBusy && (
             <button
               type="button"
-              onClick={() => void submitYouTube()}
+              onClick={() => {
+                if (jobId) {
+                  void retryYouTube()
+                } else {
+                  void submitYouTube()
+                }
+              }}
               className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-white text-[#0A0A0A] border-2 border-[#0A0A0A] rounded-lg shadow-[2px_2px_0px_0px_#0A0A0A] hover:bg-[#FFE600]"
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Retry</span>
+              <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
             </button>
           )}
         </div>
       )}
 
       {/* Success State */}
-      {status === 'completed' && result && (
+      {status === 'completed' && job?.video_id && (
         <div
           role="status"
           className="p-4 rounded-lg border-2 border-[#0A0A0A] bg-[#FFE600]/25 space-y-2.5"
@@ -219,17 +383,9 @@ export const YouTubeIngestCard = ({ onSuccess }: YouTubeIngestCardProps) => {
                 YouTube video ingested
               </p>
               <p className="text-xs font-mono text-neutral-700 mt-0.5 break-all">
-                ID: {result.video_id} • Status: {result.processing_status}
+                ID: {job.video_id} • Status: {job.status}
               </p>
             </div>
-          </div>
-          <div className="text-xs font-mono text-neutral-800 space-y-0.5 pt-2 border-t border-[#0A0A0A]/20">
-            <p className="truncate" title={result.original_title}>
-              Title: {result.original_title}
-            </p>
-            <p>
-              Size: {formatBytes(result.file_size)} • Duration: {formatDuration(result.duration)}
-            </p>
           </div>
           <Link
             to="/app/videos"

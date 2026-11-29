@@ -194,19 +194,19 @@ def test_style_presets_and_safe_areas():
     """Verify Classic, Bold Shorts, Minimal, and Custom presets + safe-area margins."""
     classic = resolve_subtitle_style("classic")
     assert classic.preset == SubtitleStylePreset.CLASSIC
-    assert classic.text_color == "#FFFFFF"
+    assert classic.font_size == 15
+    assert classic.bold is True
+    assert classic.text_color == "#FFE600"
+    assert classic.background_opacity == 0.0
+    assert classic.border_style == 1
+    assert classic.outline_thickness == 1
     assert classic.alignment == 2
     assert classic.margin_v == settings.subtitle_burn_margin_v
     assert classic.margin_l == settings.subtitle_burn_margin_h
 
-    bold_shorts = resolve_subtitle_style(SubtitleStylePreset.BOLD_SHORTS)
-    assert bold_shorts.bold is True
-    assert bold_shorts.font_size > classic.font_size
-    assert bold_shorts.outline_thickness >= 4
-
-    minimal = resolve_subtitle_style("minimal")
-    assert minimal.font_size < classic.font_size
-    assert minimal.background_opacity < classic.background_opacity
+    for preset in (SubtitleStylePreset.BOLD_SHORTS, SubtitleStylePreset.MINIMAL):
+        preset_style = resolve_subtitle_style(preset)
+        assert preset_style.model_dump(exclude={"preset"}) == classic.model_dump(exclude={"preset"})
 
     custom = resolve_subtitle_style(
         "custom",
@@ -229,9 +229,14 @@ def test_style_presets_and_safe_areas():
     # ASS color conversion & force_style string
     assert hex_to_ass_color("#FFFFFF", opacity=1.0) == "&H00FFFFFF"
     assert hex_to_ass_color("#000000", opacity=0.0) == "&HFF000000"
+    bold_shorts = resolve_subtitle_style(SubtitleStylePreset.BOLD_SHORTS)
     force_str = build_force_style_string(bold_shorts)
     assert "Bold=-1" in force_str
     assert "Alignment=2" in force_str
+    classic_force_str = build_force_style_string(classic)
+    assert "PrimaryColour=&H0000E6FF" in classic_force_str
+    assert "BorderStyle=1" in classic_force_str
+    assert "BackColour=&HFF000000" in classic_force_str
 
     with assert_raises(InvalidSubtitleStyleError, "unsupported"):
         resolve_subtitle_style("neon_3d")

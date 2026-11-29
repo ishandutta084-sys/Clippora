@@ -2,7 +2,7 @@
 
 **Current Stage:** Phase 1 Complete (Foundation, Architecture & Public Landing Page)  
 **Parent Entity:** Kairos Studio  
-**Last Verified:** 2026-11-24
+**Last Verified:** 2026-11-29
 
 ---
 
@@ -10,9 +10,10 @@
 
 ### Frontend & Landing Page (Tape & Timeline Theme)
 - [x] **Theme & Design System**: High-contrast editorial visual identity implemented using `#FFFFFF` (primary bg), `#0A0A0A` (primary text/blocks), `#FF2E63` (hot pink accent), `#FFE600` (electric yellow highlight), and `#F5F5F5` (secondary surface). Tactile 2px black borders and hard offset box-shadows (`shadow-[4px_4px_0px_0px_#0A0A0A]`). Zero leftover purple or violet tokens.
-- [x] **Navbar (`#top`)**: Responsive sticky navigation with Clippora wordmark, beta badge, smooth anchor links (`#product`, `#features`, `#how-it-works`, `#faq`), and accessible mobile hamburger drawer.
-- [x] **Hero Section (`#product`)**: High-impact editorial headline with tape badges, primary/secondary action buttons, and a studio NLE mockup with source monitor, timeline tracks, and virality tags.
-- [x] **Video Showcase**: Multi-clip demonstration featuring a 16:9 master video preview, multi-segment scrubber, and 3 vertical 9:16 short previews with virality scores.
+- [x] **Navbar (`#top`)**: Responsive sticky navigation with Clippora wordmark, beta badge, accessible mobile hamburger drawer, and routed section links for Product (`#clippora-studio`), Features, How It Works, and FAQ.
+- [x] **Hero**: High-impact editorial headline with tape badges, primary/secondary action buttons, and a studio NLE mockup with source monitor, timeline tracks, and virality tags.
+- [x] **Studio-First Landing Page**: Navbar → Hero → functional Clippora Studio → Features → How It Works → FAQ → Final CTA → Footer. Studio Product/Get Started/Start Clipping links navigate to the same `#clippora-studio` target, including from other routes.
+- [x] **Studio Section**: The existing MP4/YouTube submission, rights confirmation, clip-count selection, job progress, generated clips, preview, and download workflow is rendered directly after Hero and before Features.
 - [x] **Features Section (`#features`)**: 6-card feature grid with custom CSS-only editing workspace visuals (AI Moment Detection, Accurate AI Subtitles, Smart Vertical Cropping, Batch Clip Generation, AI Hooks & Captions, Preview & Export).
 - [x] **How It Works (`#how-it-works`)**: 3-step workflow (Upload Your Video, Discover the Best Moments, Your Shorts Are Ready) with a desktop connecting rail, direction indicators, and CSS illustrations.
 - [x] **FAQ Section (`#faq`)**: 8-item interactive accordion with smooth CSS-grid transitions, step numbers, category badges, and accessible keyboard navigation (collapsed by default).
@@ -42,7 +43,7 @@
 
 ## 3. Not Yet Implemented (Planned for Phase 2 and Beyond)
 
-> **Note:** The UI elements for uploading, video timeline scrubbing, and clip previewing are currently illustrative frontend mockups. Real processing pipelines will be connected in subsequent phases.
+> **Note:** The root landing page includes the functional Clippora Studio workflow. The reusable `VideoShowcase` component remains in the codebase but is no longer included in the landing-page composition.
 
 ### Phase 2: Video Ingestion & Local Storage (Completed)
 - [x] **Multipart Video Upload API (`POST /api/videos/upload`)**: Enforces .mp4 container signature (`ftyp` box), extension check, MIME type check, empty file check, and 2048 MB streaming size limit.
@@ -52,7 +53,7 @@
 - [x] **Video Details Endpoint (`GET /api/videos/{video_id}`)**: Returns upload status, metadata extraction status, and technical video properties (or 404 for unknown IDs).
 - [x] **Automatic Video Thumbnail Generation (`GET /api/videos/{video_id}/thumbnail`)**: Generates representative JPEG frames via FFmpeg (`scale=w=640:h=360:force_original_aspect_ratio=decrease`) sampled at 25% duration, stored under `<video_id>.jpg` in `backend/storage/thumbnails/` without distorting aspect ratios.
 - [x] **Video Library & Storage Management API (`GET /api/videos`, `DELETE /api/videos/{video_id}`, `GET /api/videos/storage/summary`)**: Paginated video listing, SQL-wildcard-safe search, status/metadata/thumbnail filtering, deterministic ordering, safe cascade deletion of video + thumbnail assets with path-traversal prevention, and aggregate storage tracking.
-- [x] **YouTube URL Ingestion (`POST /api/videos/youtube`)**: Strict validation of YouTube hostnames and 11-char video IDs, playlist/lookalike/SSRF rejection, caller rights confirmation (`confirm_rights: true`), yt-dlp Python API integration with pre-download metadata inspection, configurable duration (max 7200s) and size (max 2048 MB) limits, automatic MP4 containerization, database persistence, and chained metadata + thumbnail generation.
+- [x] **YouTube URL Ingestion (`POST /api/videos/youtube`)**: Strict validation of YouTube hostnames and 11-char video IDs, playlist/lookalike/SSRF rejection, caller rights confirmation (`confirm_rights: true`), yt-dlp Python API integration with pre-download metadata inspection, configurable duration (max 7200s) and size (max 2048 MB) limits, automatic MP4 containerization, database persistence, and chained metadata + thumbnail generation. Long downloads run as persistent SQLite jobs and return `202 Accepted` immediately.
 - [x] **End-to-End Ingestion Testing & Stabilization**: Complete isolated testing across MP4 uploads, YouTube ingestion, error scenarios (corrupt files, 0-byte, invalid URLs, unavailable video, timeouts, size/duration overages, downstream tool failures, ghost files), pagination, and storage consistency with zero leaks into persistent storage.
 
 ### Phase 3: AI Transcription & Moment Detection (In Progress)
@@ -192,3 +193,23 @@
   - **Worker Abstraction (`backend/app/services/workers/`)**: Added `WorkerDispatcher`, `LocalWorkerDispatcher` (delegating to existing `ClippingWorker`, `TranscriptionWorker`, and `RenderingWorker` without duplicating execution logic), and `RemoteWorkerDispatcherStub`.
   - **Configuration & Wiring**: Added startup-validated `STORAGE_BACKEND=local` and `WORKER_MODE=local` in `config.py` and `.env.example`, wired into `main.py`, `videos.py`, `clipping.py`, `rendering.py`, and `clipping_orchestrator.py`. SQLite retained.
   - **Verification & Docs**: [PHASE_9_1_STORAGE_WORKER_ABSTRACTION.md](file:///c:/Users/User/Projects/Clippora/docs/PHASE_9_1_STORAGE_WORKER_ABSTRACTION.md); Phase 9.1 suite **7/7 passed** (`1.08s`); full backend suite **203 passed, 5 pre-existing failures** (`78.44s`, 0 Phase 9.1 regressions).
+- [x] **Phase 9.2: Chunk-0 Priority Processing & First 3 Clips Delivery**:
+  - **Chunk-0 Priority & Direct Segment-to-Render**: Added `start_time`/`duration_seconds` slice extraction in `audio_service.py`, prioritized Chunk `0` (with `priority_chunk_0_output` reuse) in `chunked_transcriber.py`, added in-memory live segment fallback in `subtitle_service.py` so priority clips generate subtitles before full SQLite `save_transcript()`, and wired priority 3-clip dispatch + deduplicated background continuation in `clipping_orchestrator.py` and `batch_rendering_service.py` (`status == "queued"`).
+  - **Measured Local Benchmarks (`Intel i5 13th Gen`, `16 GB RAM`, `balanced` `int8`)**:
+    - *10-min (`600s`, cold HF model download)*: `first_clip=90.58s`, `third_clip=93.97s`, `total=161.76s` (`10/10` clips).
+    - *30-min (`1800s`, warm model)*: `first_clip=63.34s`, **`third_clip=66.20s`** (down from `111.89s` in Phase 8.2G, **40.8% faster**), `total=324.70s` (`12/12` clips).
+    - *60-min & 120-min*: Not directly benchmarked (`~65–85s` estimated on warm CPU if Chunk 0 has `>=3` valid moments).
+  - **Verification & Docs**: [PHASE_9_2_FIRST_THREE_CLIPS_PRIORITY.md](file:///c:/Users/User/Projects/Clippora/docs/PHASE_9_2_FIRST_THREE_CLIPS_PRIORITY.md); Phase 9.2 suite **4/4 passed** (`1.16s`); frontend suite **6/6 files, 22/22 passed** (`7.21s`); targeted isolation check **9/9 passed** (`46.57s`); full monolithic backend suite **203 passed, 9 failed** (5 Phase 9.1 baseline + 4 monolithic isolation/contention artifacts, 0 Phase 9.2 regressions).
+- [x] **Subtitle Styling Correction (2026-11-29)**:
+  - **Shared FFmpeg/libass Style**: Standard presets now use bold yellow `#FFE600` text, 15-unit ASS sizing calibrated for 720x1280 output, center alignment, a 1px black outline, no opaque box, and compact bottom safe-area margins.
+  - **Consistent Render Paths**: The batch single-pass path now uses the common subtitle filter builder; standard presets share the same visual configuration across rendering paths. Transcript text, timestamps, and clip offsets were left unchanged.
+  - **Verification**: Subtitle burning **5/5 groups**, subtitle generation/timing **8/8 groups**, batch rendering **5/5 groups**, and end-to-end rendering **1/1** passed. Rendered a 720x1280 sample and inspected actual frames before, during, and after the cue.
+- [x] **YouTube Ingestion Timeout Fix (2026-11-29)**:
+  - **Root Cause**: Both YouTube submission endpoints awaited synchronous yt-dlp download, metadata extraction, and thumbnail generation before responding. The frontend calls used a 300-second timeout, so large downloads kept requests open and blocked FastAPI's event loop.
+  - **Persistent Async Jobs**: Both Studio and Upload ingestion now return `202 Accepted` with a job ID; a bounded local worker persists `QUEUED`, `DOWNLOADING`, `INGESTED`, `FAILED`, and `CANCELLED` states in SQLite, exposes status/retry/cancel routes, and starts Studio clipping automatically after ingestion.
+  - **Frontend & Reliability**: Both pages poll and persist job IDs across refreshes; retry reuses the existing job. yt-dlp progress is exposed only when a byte total is available, failed/cancelled downloads clean up files, and interrupted downloads are requeued on startup.
+  - **Verification**: Persistent ingestion tests **11/11**, existing YouTube validation/downloader/ingestion suite passed, worker dispatcher lifecycle regression **1/1**, frontend suite **24/24**, and frontend production build passed. No live YouTube download was used; downloader timing/failure paths were mocked.
+- [x] **Landing Page Studio-First Restructure (2026-11-29)**:
+  - **Composition**: Removed the decorative VideoShowcase component from the landing page and moved the existing functional Studio directly after Hero and before Features. Added the existing Final CTA before Footer.
+  - **Navigation**: Product, Get Started, Hero Start Clipping, and Final CTA all target the same `#clippora-studio` section. Features, How It Works, and FAQ keep their section targets; cross-route navigation returns to `/` and scrolls after the landing page mounts.
+  - **Verification**: Frontend suite **26/26**, targeted Studio/navigation tests **6/6**, TypeScript/production build passed, lint passed with existing warnings. Browser visual inspection was unavailable because the browser page was not shared.

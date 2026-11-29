@@ -1,8 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { clippingService } from '../../services/clippingService'
+import { videoService } from '../../services/videoService'
 import type { ClippingJobResponse } from '../../types/api'
+import { Navbar } from '../../components/layout/Navbar'
 import Home from '../Home'
 
 vi.mock('../../services/clippingService', () => ({
@@ -17,7 +19,16 @@ vi.mock('../../services/clippingService', () => ({
   },
 }))
 
+vi.mock('../../services/videoService', () => ({
+  videoService: {
+    getYouTubeIngestionJob: vi.fn(),
+    retryYouTubeIngestionJob: vi.fn(),
+    cancelYouTubeIngestionJob: vi.fn(),
+  },
+}))
+
 const mockedClipping = vi.mocked(clippingService)
+const mockedVideo = vi.mocked(videoService)
 
 const completedJob: ClippingJobResponse = {
   job_id: 'clip-job-1',
@@ -114,6 +125,117 @@ describe('Root Page Unified One-Click Clippora Studio', () => {
     })
   })
 
+  it('places the functional Studio after the Hero and removes the decorative showcase', () => {
+    const { container } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/" element={<Home />} />
+        </Routes>
+      </MemoryRouter>
+    )
+
+    const sectionIds = Array.from(container.querySelectorAll('main > section')).map(
+      (section) => section.id
+    )
+
+    expect(sectionIds).toEqual([
+      '',
+      'clippora-studio',
+      'features',
+      'how-it-works',
+      'faq',
+      '',
+    ])
+    expect(screen.queryByText(/the clippora difference/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/source master video/i)).not.toBeInTheDocument()
+  })
+
+  it('routes landing navigation from other routes to the root section targets', async () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'scrollIntoView'
+    )
+    const scrolledSectionIds: string[] = []
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: function (this: HTMLElement) {
+        scrolledSectionIds.push(this.id)
+      },
+    })
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/app/videos']}>
+          <Routes>
+            <Route path="/app/videos" element={<Navbar />} />
+            <Route path="/" element={<Home />} />
+          </Routes>
+        </MemoryRouter>
+      )
+
+      const nav = within(screen.getByRole('navigation', { name: 'Main Navigation' }))
+      expect(nav.getByRole('link', { name: 'Product' })).toHaveAttribute(
+        'href',
+        '/#clippora-studio'
+      )
+      expect(nav.getByRole('link', { name: 'Features' })).toHaveAttribute(
+        'href',
+        '/#features'
+      )
+      expect(nav.getByRole('link', { name: 'How It Works' })).toHaveAttribute(
+        'href',
+        '/#how-it-works'
+      )
+      expect(nav.getByRole('link', { name: 'FAQ' })).toHaveAttribute('href', '/#faq')
+
+      fireEvent.click(nav.getByRole('link', { name: 'Product' }))
+
+      await waitFor(() => {
+        expect(screen.getByRole('heading', { name: /clippora studio/i })).toBeInTheDocument()
+        expect(scrolledSectionIds).toContain('clippora-studio')
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: /get started/i }))
+      fireEvent.click(screen.getAllByRole('button', { name: /start clipping/i })[0])
+      fireEvent.click(screen.getByRole('link', { name: /open clippora studio/i }))
+
+      await waitFor(() => {
+        expect(scrolledSectionIds.filter((id) => id === 'clippora-studio')).toHaveLength(4)
+      })
+
+      fireEvent.click(
+        within(screen.getByRole('navigation', { name: 'Main Navigation' })).getByRole(
+          'link',
+          { name: 'Features' }
+        )
+      )
+      fireEvent.click(
+        within(screen.getByRole('navigation', { name: 'Main Navigation' })).getByRole(
+          'link',
+          { name: 'How It Works' }
+        )
+      )
+      fireEvent.click(
+        within(screen.getByRole('navigation', { name: 'Main Navigation' })).getByRole(
+          'link',
+          { name: 'FAQ' }
+        )
+      )
+
+      await waitFor(() => {
+        expect(scrolledSectionIds).toEqual(
+          expect.arrayContaining(['features', 'how-it-works', 'faq'])
+        )
+      })
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalDescriptor)
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+      }
+    }
+  })
+
   it('restores persisted job results after browser refresh', async () => {
     window.localStorage.setItem('clippora_active_clipping_job', 'clip-job-1')
     mockedClipping.getClippingJob.mockResolvedValue(completedJob)
@@ -135,13 +257,63 @@ describe('Root Page Unified One-Click Clippora Studio', () => {
     })
   })
 
+  it('restores YouTube download progress after browser refresh', async () => {
+    window.localStorage.setItem(
+      'clippora_active_youtube_ingestion_job',
+      'youtube-ingestion-1'
+    )
+    mockedVideo.getYouTubeIngestionJob.mockResolvedValue({
+      job_id: 'youtube-ingestion-1',
+      status: 'DOWNLOADING',
+      status_message: 'Downloading YouTube video.',
+      downloaded_bytes: 50,
+      total_bytes: 100,
+      progress_percentage: 50,
+      video_id: null,
+      created_at: '2026-11-27T10:00:00',
+      updated_at: '2026-11-27T10:00:30',
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/" element={<Home />} />
+        </Routes>
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(mockedVideo.getYouTubeIngestionJob).toHaveBeenCalledWith(
+        'youtube-ingestion-1',
+        expect.anything()
+      )
+      expect(
+        screen.getAllByText('Downloading YouTube video.').length
+      ).toBeGreaterThan(0)
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50')
+    })
+  })
+
   it('supports YouTube URL mode with validation and starts unified YouTube clipping job', async () => {
     mockedClipping.startYouTubeClippingJob.mockResolvedValue({
-      ...completedJob,
-      status: 'queued',
-      current_stage: 'queued',
-      progress_percentage: 0,
-      clips: [],
+      job_id: 'youtube-ingestion-1',
+      status: 'QUEUED',
+      status_message: 'Preparing YouTube video.',
+      requested_clip_count: 10,
+      video_id: null,
+      clipping_job_id: null,
+      created_at: '2026-11-27T10:00:00',
+      updated_at: '2026-11-27T10:00:00',
+    })
+    mockedVideo.getYouTubeIngestionJob.mockResolvedValue({
+      job_id: 'youtube-ingestion-1',
+      status: 'INGESTED',
+      status_message: 'Starting clipping.',
+      requested_clip_count: 10,
+      video_id: 'vid-1',
+      clipping_job_id: 'clip-job-1',
+      created_at: '2026-11-27T10:00:00',
+      updated_at: '2026-11-27T10:01:00',
     })
     mockedClipping.getClippingJob.mockResolvedValue(completedJob)
 
@@ -174,6 +346,10 @@ describe('Root Page Unified One-Click Clippora Studio', () => {
           confirm_rights: true,
           requested_clip_count: 10,
         },
+        expect.anything()
+      )
+      expect(mockedVideo.getYouTubeIngestionJob).toHaveBeenCalledWith(
+        'youtube-ingestion-1',
         expect.anything()
       )
       expect(screen.getByText('talk.mp4')).toBeInTheDocument()

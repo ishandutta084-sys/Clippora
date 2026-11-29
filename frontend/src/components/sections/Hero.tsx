@@ -13,10 +13,13 @@ import {
 } from 'lucide-react'
 import { Button } from '../ui/Button'
 import { Container } from '../ui/Container'
+import { useLandingSectionNavigation } from '../../hooks/useLandingSectionNavigation'
 
 export const Hero = () => {
+  const navigateToLandingSection = useLandingSectionNavigation()
+
   return (
-    <section id="product" className="relative pt-12 pb-20 md:pt-20 md:pb-32 bg-white overflow-hidden">
+    <section className="relative pt-12 pb-20 md:pt-20 md:pb-32 bg-white overflow-hidden">
       {/* Decorative Editorial Background Grid Lines */}
       <div
         aria-hidden="true"
@@ -54,9 +57,7 @@ export const Hero = () => {
             <Button
               size="large"
               variant="secondary"
-              onClick={() =>
-                document.getElementById('clippora-studio')?.scrollIntoView({ behavior: 'smooth' })
-              }
+              onClick={() => navigateToLandingSection('clippora-studio')}
               className="w-full sm:w-auto rounded-xl px-8 gap-2.5 text-base shadow-[4px_4px_0px_0px_#FFE600] hover:-translate-y-0.5 active:translate-y-0 transition-all"
             >
               <span>Start Clipping</span>
@@ -65,9 +66,7 @@ export const Hero = () => {
             <Button
               size="large"
               variant="outline"
-              onClick={() =>
-                document.getElementById('features')?.scrollIntoView({ behavior: 'smooth' })
-              }
+              onClick={() => navigateToLandingSection('features')}
               className="w-full sm:w-auto rounded-xl px-8 gap-2 text-base shadow-[4px_4px_0px_0px_#0A0A0A]"
             >
               <span>Explore Features</span>

@@ -2,7 +2,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
-from app.db.database import init_db, recover_stale_jobs
+from app.db.database import (
+    init_db,
+    recover_stale_jobs,
+    recover_stale_youtube_ingestion_jobs,
+)
 from app.api.routes.clipping import router as clipping_router
 from app.api.routes.content import router as content_router
 from app.api.routes.health import router as health_router
@@ -25,9 +29,11 @@ async def lifespan(app: FastAPI):
     init_db()
     # Recover any jobs interrupted by a prior unexpected server restart
     recover_stale_jobs()
+    recover_stale_youtube_ingestion_jobs()
     # Start bounded worker dispatcher (local ThreadPoolExecutors in Phase 9.1)
     dispatcher = get_worker_dispatcher()
     dispatcher.start()
+    dispatcher.dispatch_pending_youtube_ingestion_jobs()
     try:
         yield
     finally:

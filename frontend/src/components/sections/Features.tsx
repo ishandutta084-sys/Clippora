@@ -14,7 +14,7 @@ import { Container } from '../ui/Container'
 
 export const Features = () => {
   return (
-    <section id="features" className="relative py-20 md:py-28 bg-white border-t-2 border-[#0A0A0A] overflow-hidden">
+    <section id="features" className="scroll-mt-28 relative py-20 md:py-28 bg-white border-t-2 border-[#0A0A0A] overflow-hidden">
       <Container size="default">
         {/* Section Header */}
         <div className="flex flex-col items-center text-center max-w-3xl mx-auto mb-14 md:mb-20">

@@ -1,7 +1,10 @@
 import { ArrowRight, Sparkles, Scissors, Zap, Film } from 'lucide-react'
 import { Container } from '../ui/Container'
+import { useLandingSectionNavigation } from '../../hooks/useLandingSectionNavigation'
 
 export const FinalCTA = () => {
+  const navigateToLandingSection = useLandingSectionNavigation()
+
   return (
     <section className="relative py-24 md:py-32 bg-[#0A0A0A] text-white border-t-3 border-[#0A0A0A] overflow-hidden">
       {/* Background Subtle Editorial Grid */}
@@ -49,19 +52,27 @@ export const FinalCTA = () => {
           <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4 w-full sm:w-auto">
             {/* Primary CTA Link */}
             <a
-              href="#how-it-works"
+              href="/#clippora-studio"
+              onClick={(event) => {
+                event.preventDefault()
+                navigateToLandingSection('clippora-studio')
+              }}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-8 py-3.5 rounded-xl bg-[#FF2E63] text-white hover:bg-[#E01E53] border-2 border-white shadow-[4px_4px_0px_0px_#FFE600] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none font-bold text-base tracking-tight transition-all"
             >
-              <span>Explore How It Works</span>
+              <span>Start Clipping</span>
               <ArrowRight className="w-4 h-4" />
             </a>
 
             {/* Secondary CTA Link */}
             <a
-              href="#features"
+              href="/#clippora-studio"
+              onClick={(event) => {
+                event.preventDefault()
+                navigateToLandingSection('clippora-studio')
+              }}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-8 py-3.5 rounded-xl bg-white text-[#0A0A0A] hover:bg-neutral-100 border-2 border-white shadow-[4px_4px_0px_0px_#FF2E63] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none font-bold text-base tracking-tight transition-all"
             >
-              <span>Explore Features</span>
+              <span>Open Clippora Studio</span>
             </a>
           </div>
 

@@ -4,6 +4,7 @@ import type {
   ClipCountOption,
   ClippingJobResponse,
   UploadProgressEvent,
+  YouTubeIngestionJobResponse,
 } from '../types/api'
 
 export const clippingService = {
@@ -31,11 +32,11 @@ export const clippingService = {
       requested_clip_count: ClipCountOption
     },
     options?: ApiRequestOptions
-  ): Promise<ClippingJobResponse> {
-    return apiClient.post<ClippingJobResponse>(
+  ): Promise<YouTubeIngestionJobResponse> {
+    return apiClient.post<YouTubeIngestionJobResponse>(
       '/api/clipping-jobs/youtube',
       payload,
-      { timeoutMs: 300_000, ...options }
+      options
     )
   },
 

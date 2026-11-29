@@ -115,18 +115,18 @@ class SubtitleStyleConfig(BaseModel):
 
     preset: SubtitleStylePreset = SubtitleStylePreset.CLASSIC
     font_family: str = Field(default="Arial")
-    font_size: int = Field(default=42, ge=14, le=120)
-    bold: bool = False
-    text_color: str = Field(default="#FFFFFF")
+    font_size: int = Field(default=15, ge=14, le=120)
+    bold: bool = True
+    text_color: str = Field(default="#FFE600")
     outline_color: str = Field(default="#000000")
-    outline_thickness: int = Field(default=2, ge=0, le=12)
+    outline_thickness: int = Field(default=1, ge=0, le=12)
     background_color: str = Field(default="#000000")
-    background_opacity: float = Field(default=0.55, ge=0.0, le=1.0)
-    border_style: int = Field(default=3, ge=1, le=3)
+    background_opacity: float = Field(default=0.0, ge=0.0, le=1.0)
+    border_style: int = Field(default=1, ge=1, le=3)
     alignment: int = Field(default=2, ge=1, le=9)
-    margin_v: int = Field(default=140, ge=20, le=500)
-    margin_l: int = Field(default=48, ge=10, le=200)
-    margin_r: int = Field(default=48, ge=10, le=200)
+    margin_v: int = Field(default=24, ge=20, le=500)
+    margin_l: int = Field(default=32, ge=10, le=200)
+    margin_r: int = Field(default=32, ge=10, le=200)
     max_line_width: Optional[int] = Field(default=None, ge=10, le=80)
 
     @field_validator("text_color", "outline_color", "background_color")
@@ -202,14 +202,14 @@ def resolve_subtitle_style(
         return SubtitleStyleConfig(
             preset=SubtitleStylePreset.CLASSIC,
             font_family=default_font,
-            font_size=42,
-            bold=False,
-            text_color="#FFFFFF",
+            font_size=15,
+            bold=True,
+            text_color="#FFE600",
             outline_color="#000000",
-            outline_thickness=2,
+            outline_thickness=1,
             background_color="#000000",
-            background_opacity=0.55,
-            border_style=3,
+            background_opacity=0.0,
+            border_style=1,
             alignment=2,
             margin_v=default_mv,
             margin_l=default_mh,
@@ -220,16 +220,16 @@ def resolve_subtitle_style(
         return SubtitleStyleConfig(
             preset=SubtitleStylePreset.BOLD_SHORTS,
             font_family=default_font,
-            font_size=50,
+            font_size=15,
             bold=True,
-            text_color="#FFFFFF",
+            text_color="#FFE600",
             outline_color="#000000",
-            outline_thickness=4,
+            outline_thickness=1,
             background_color="#000000",
             background_opacity=0.0,
             border_style=1,
             alignment=2,
-            margin_v=min(500, default_mv + 10),
+            margin_v=default_mv,
             margin_l=default_mh,
             margin_r=default_mh,
         )
@@ -238,16 +238,16 @@ def resolve_subtitle_style(
         return SubtitleStyleConfig(
             preset=SubtitleStylePreset.MINIMAL,
             font_family=default_font,
-            font_size=38,
-            bold=False,
-            text_color="#FFFFFF",
+            font_size=15,
+            bold=True,
+            text_color="#FFE600",
             outline_color="#000000",
             outline_thickness=1,
             background_color="#000000",
-            background_opacity=0.35,
-            border_style=3,
+            background_opacity=0.0,
+            border_style=1,
             alignment=2,
-            margin_v=max(20, default_mv - 10),
+            margin_v=default_mv,
             margin_l=default_mh,
             margin_r=default_mh,
         )

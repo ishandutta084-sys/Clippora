@@ -11,6 +11,9 @@ vi.mock('../../services/videoService', () => ({
     listVideos: vi.fn(),
     uploadVideo: vi.fn(),
     ingestYouTube: vi.fn(),
+    getYouTubeIngestionJob: vi.fn(),
+    retryYouTubeIngestionJob: vi.fn(),
+    cancelYouTubeIngestionJob: vi.fn(),
     resolveThumbnailUrl: vi.fn((url: string | null | undefined) =>
       url ? `http://127.0.0.1:8000${url}` : null
     ),
@@ -187,24 +190,59 @@ describe('UploadPage', () => {
     })
 
     mockedVideoService.ingestYouTube.mockResolvedValueOnce({
-      status: 'success',
+      job_id: 'youtube-job-999',
+      status: 'INGESTED',
       video_id: 'yt-999',
-      original_title: 'Sample Talk',
-      original_filename: 'Sample_Talk.mp4',
-      downloaded_filename: 'yt-999.mp4',
-      file_size: 4096,
-      duration: 25,
-      mime_type: 'video/mp4',
-      processing_status: 'UPLOADED',
-      metadata_status: 'COMPLETED',
-      thumbnail_status: 'COMPLETED',
-      thumbnail_url: '/api/videos/yt-999/thumbnail',
+      created_at: '2026-11-27T10:00:00',
+      updated_at: '2026-11-27T10:01:00',
     })
     fireEvent.click(submitBtn)
 
     await waitFor(() => {
       expect(screen.getByText(/youtube video ingested/i)).toBeInTheDocument()
       expect(screen.getAllByText(/yt-999/i).length).toBeGreaterThanOrEqual(1)
+    })
+  })
+
+  it('shows the downloader failure reason and retries the persisted job', async () => {
+    renderUploadPage()
+    fireEvent.change(screen.getByLabelText(/youtube video url/i), {
+      target: { value: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+    })
+    fireEvent.click(screen.getByRole('checkbox'))
+    mockedVideoService.ingestYouTube.mockResolvedValue({
+      job_id: 'youtube-job-failed',
+      status: 'QUEUED',
+      created_at: '2026-11-27T10:00:00',
+      updated_at: '2026-11-27T10:00:00',
+    })
+    mockedVideoService.getYouTubeIngestionJob.mockResolvedValue({
+      job_id: 'youtube-job-failed',
+      status: 'FAILED',
+      error_message: 'Video is unavailable.',
+      created_at: '2026-11-27T10:00:00',
+      updated_at: '2026-11-27T10:01:00',
+    })
+    mockedVideoService.retryYouTubeIngestionJob.mockResolvedValue({
+      job_id: 'youtube-job-failed',
+      status: 'QUEUED',
+      status_message: 'Preparing YouTube video.',
+      created_at: '2026-11-27T10:00:00',
+      updated_at: '2026-11-27T10:02:00',
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /ingest youtube video/i }))
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/video is unavailable/i).length).toBeGreaterThan(0)
+      expect(screen.getByRole('button', { name: /^retry$/i })).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /^retry$/i }))
+    await waitFor(() => {
+      expect(mockedVideoService.retryYouTubeIngestionJob).toHaveBeenCalledWith(
+        'youtube-job-failed'
+      )
     })
   })
 

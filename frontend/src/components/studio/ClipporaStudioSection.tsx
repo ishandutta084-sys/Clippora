@@ -18,10 +18,12 @@ import { isJobActive, useJobPolling } from '../../hooks/useJobPolling'
 import { ApiError } from '../../services/apiClient'
 import { clippingService } from '../../services/clippingService'
 import { processingService } from '../../services/processingService'
+import { videoService } from '../../services/videoService'
 import type {
   ClipCountOption,
   ClippingJobResponse,
   UploadProgressEvent,
+  YouTubeIngestionJobResponse,
 } from '../../types/api'
 import { formatDuration } from '../../utils/formatters'
 import {
@@ -34,6 +36,7 @@ import { Container } from '../ui/Container'
 
 const CLIP_COUNT_OPTIONS: ClipCountOption[] = [10, 30, 50, 100]
 const STORAGE_KEY = 'clippora_active_clipping_job'
+const YOUTUBE_INGESTION_STORAGE_KEY = 'clippora_active_youtube_ingestion_job'
 
 function readPersistedJobId(): string | null {
   try {
@@ -55,30 +58,51 @@ function persistJobId(jobId: string | null): void {
   }
 }
 
+function readPersistedIngestionJobId(): string | null {
+  try {
+    return window.localStorage.getItem(YOUTUBE_INGESTION_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+function persistIngestionJobId(jobId: string | null): void {
+  try {
+    if (jobId) {
+      window.localStorage.setItem(YOUTUBE_INGESTION_STORAGE_KEY, jobId)
+    } else {
+      window.localStorage.removeItem(YOUTUBE_INGESTION_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function getStageLabel(stage: string): string {
   switch (stage) {
     case 'queued':
-      return 'Preparing video'
     case 'extracting_audio':
       return 'Preparing video'
+    case 'transcribing_priority':
     case 'chunking_audio':
-      return 'Preparing audio chunks'
+      return 'Processing priority segment'
     case 'transcribing':
       return 'Transcribing audio'
     case 'detecting_moments':
-      return 'Finding interesting moments'
     case 'ranking_candidates':
-      return 'Ranking best moments'
+      return 'Finding best moments'
+    case 'rendering_priority':
+      return 'Rendering first 3 clips'
     case 'creating_clips':
-      return 'Creating clips'
+      return 'Rendering clips'
     case 'adding_subtitles':
       return 'Adding subtitles'
     case 'finalizing':
       return 'Finalizing clips'
     case 'completed':
-      return 'Clips ready'
+      return 'All available clips completed'
     case 'partially_completed':
-      return 'Clips ready (partial)'
+      return 'All available clips completed (partial)'
     case 'cancelled':
       return 'Processing cancelled'
     case 'failed':
@@ -104,13 +128,29 @@ export const ClipporaStudioSection = () => {
 
   const [jobId, setJobId] = useState<string | null>(() => readPersistedJobId())
   const [job, setJob] = useState<ClippingJobResponse | null>(null)
+  const [ingestionJobId, setIngestionJobId] = useState<string | null>(
+    () => readPersistedIngestionJobId()
+  )
+  const [ingestionJob, setIngestionJob] =
+    useState<YouTubeIngestionJobResponse | null>(null)
   const [isRetrying, setIsRetrying] = useState(false)
+  const [isRetryingIngestion, setIsRetryingIngestion] = useState(false)
   const [isCancelling, setIsCancelling] = useState(false)
+  const [isCancellingIngestion, setIsCancellingIngestion] = useState(false)
   const [isExportingZip, setIsExportingZip] = useState(false)
   const [exportError, setExportError] = useState<string | null>(null)
 
   const isJobRunning = Boolean(jobId) && (job === null || isJobActive(job.status))
-  const isBusy = isUploading || isJobRunning
+  const isIngestionRunning =
+    Boolean(ingestionJobId) &&
+    (ingestionJob === null ||
+      ingestionJob.status === 'QUEUED' ||
+      ingestionJob.status === 'DOWNLOADING' ||
+      (ingestionJob.status === 'INGESTED' &&
+        Boolean(ingestionJob.requested_clip_count) &&
+        !ingestionJob.clipping_job_id &&
+        !ingestionJob.error_message))
+  const isBusy = isUploading || isJobRunning || isIngestionRunning
 
   const fetchJob = useCallback(
     (id: string, signal: AbortSignal) => clippingService.getClippingJob(id, { signal }),
@@ -139,6 +179,48 @@ export const ClipporaStudioSection = () => {
     fetcher: fetchJob,
     onData: handleJobData,
     onError: handleJobError,
+  })
+
+  const fetchIngestionJob = useCallback(
+    (id: string, signal: AbortSignal) =>
+      videoService.getYouTubeIngestionJob(id, { signal }),
+    []
+  )
+
+  const handleIngestionJobData = useCallback(
+    (data: YouTubeIngestionJobResponse) => {
+      setIngestionJob(data)
+      setErrorMessage(data.error_message ?? null)
+      if (data.status === 'INGESTED' && data.clipping_job_id) {
+        persistIngestionJobId(null)
+        setIngestionJobId(null)
+        persistJobId(data.clipping_job_id)
+        setJobId(data.clipping_job_id)
+        setJob(null)
+      } else if (data.status === 'INGESTED' && data.error_message) {
+        setErrorMessage(`Video ready, but clipping could not start: ${data.error_message}`)
+      }
+    },
+    []
+  )
+
+  const handleIngestionJobError = useCallback((error: Error) => {
+    if (error instanceof ApiError && error.status === 404) {
+      persistIngestionJobId(null)
+      setIngestionJobId(null)
+      setIngestionJob(null)
+      return
+    }
+    setErrorMessage(error.message)
+  }, [])
+
+  useJobPolling<YouTubeIngestionJobResponse>({
+    jobId: ingestionJobId,
+    enabled: isIngestionRunning,
+    intervalMs: 1500,
+    fetcher: fetchIngestionJob,
+    onData: handleIngestionJobData,
+    onError: handleIngestionJobError,
   })
 
   const handleFilePicked = (file: File | null) => {
@@ -191,7 +273,12 @@ export const ClipporaStudioSection = () => {
       setIsUploading(true)
       setErrorMessage(null)
       setExportError(null)
+      persistJobId(null)
+      setJobId(null)
       setJob(null)
+      persistIngestionJobId(null)
+      setIngestionJobId(null)
+      setIngestionJob(null)
 
       try {
         const response = await clippingService.startYouTubeClippingJob(
@@ -202,9 +289,9 @@ export const ClipporaStudioSection = () => {
           },
           { signal: controller.signal }
         )
-        persistJobId(response.job_id)
-        setJobId(response.job_id)
-        setJob(response)
+        persistIngestionJobId(response.job_id)
+        setIngestionJobId(response.job_id)
+        setIngestionJob(response)
       } catch (error) {
         if (error instanceof ApiError && error.isAborted) {
           setErrorMessage('Request was cancelled.')
@@ -234,6 +321,11 @@ export const ClipporaStudioSection = () => {
     setIsUploading(true)
     setErrorMessage(null)
     setExportError(null)
+    persistIngestionJobId(null)
+    setIngestionJobId(null)
+    setIngestionJob(null)
+    persistJobId(null)
+    setJobId(null)
     setJob(null)
     setUploadProgress({
       loaded: 0,
@@ -283,6 +375,41 @@ export const ClipporaStudioSection = () => {
     }
   }
 
+  const handleRetryIngestion = async () => {
+    if (!ingestionJobId || isRetryingIngestion) {
+      return
+    }
+    setIsRetryingIngestion(true)
+    setErrorMessage(null)
+    try {
+      const updated = await videoService.retryYouTubeIngestionJob(ingestionJobId)
+      setIngestionJob(updated)
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Failed to retry YouTube ingestion.'
+      )
+    } finally {
+      setIsRetryingIngestion(false)
+    }
+  }
+
+  const handleCancelIngestion = async () => {
+    if (!ingestionJobId || isCancellingIngestion) {
+      return
+    }
+    setIsCancellingIngestion(true)
+    try {
+      const updated = await videoService.cancelYouTubeIngestionJob(ingestionJobId)
+      setIngestionJob(updated)
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : 'Failed to cancel YouTube ingestion.'
+      )
+    } finally {
+      setIsCancellingIngestion(false)
+    }
+  }
+
   const handleResetSession = () => {
     if (isBusy) {
       return
@@ -290,6 +417,9 @@ export const ClipporaStudioSection = () => {
     persistJobId(null)
     setJobId(null)
     setJob(null)
+    persistIngestionJobId(null)
+    setIngestionJobId(null)
+    setIngestionJob(null)
     setSelectedFile(null)
     setErrorMessage(null)
     setExportError(null)
@@ -335,7 +465,7 @@ export const ClipporaStudioSection = () => {
     <section
       id="clippora-studio"
       aria-labelledby="clippora-studio-heading"
-      className="py-16 sm:py-24 bg-[#F5F5F5] border-t-4 border-b-4 border-[#0A0A0A]"
+      className="scroll-mt-28 py-16 sm:py-24 bg-[#F5F5F5] border-t-4 border-b-4 border-[#0A0A0A]"
     >
       <Container size="default">
         {/* Studio Header */}
@@ -587,6 +717,94 @@ export const ClipporaStudioSection = () => {
               </div>
             )}
 
+            {ingestionJob && !job && (
+              <div
+                role={ingestionJob.status === 'FAILED' ? 'alert' : 'status'}
+                aria-live="polite"
+                className="p-4 rounded-xl border-2 border-[#0A0A0A] bg-[#F5F5F5] space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    {isIngestionRunning ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#FF2E63] shrink-0 mt-0.5" aria-hidden="true" />
+                    ) : ingestionJob.status === 'FAILED' ? (
+                      <AlertCircle className="w-4 h-4 text-[#FF2E63] shrink-0 mt-0.5" aria-hidden="true" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    )}
+                    <div>
+                      <p className="text-sm font-bold text-[#0A0A0A]">
+                        {ingestionJob.status === 'QUEUED'
+                          ? 'Preparing YouTube video.'
+                          : ingestionJob.status === 'DOWNLOADING'
+                            ? 'Downloading YouTube video.'
+                            : ingestionJob.status === 'INGESTED'
+                              ? 'Video ready. Starting clipping.'
+                              : ingestionJob.status === 'CANCELLED'
+                                ? 'YouTube ingestion cancelled.'
+                                : 'YouTube download failed.'}
+                      </p>
+                      {ingestionJob.status_message && (
+                        <p className="mt-1 text-xs text-neutral-700">
+                          {ingestionJob.status_message}
+                        </p>
+                      )}
+                      {ingestionJob.error_message && (
+                        <p className="mt-1 text-xs text-[#B42318]">
+                          {ingestionJob.error_message}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  {(['FAILED', 'CANCELLED'].includes(ingestionJob.status) ||
+                    (ingestionJob.status === 'INGESTED' &&
+                      Boolean(ingestionJob.error_message))) && (
+                    <button
+                      type="button"
+                      disabled={isRetryingIngestion}
+                      onClick={() => void handleRetryIngestion()}
+                      className="inline-flex items-center gap-2 px-3 py-2 text-xs font-bold bg-[#FFE600] text-[#0A0A0A] border-2 border-[#0A0A0A] rounded-lg disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{isRetryingIngestion ? 'Retrying…' : 'Retry download'}</span>
+                    </button>
+                  )}
+                  {ingestionJob.status === 'DOWNLOADING' && (
+                    <button
+                      type="button"
+                      disabled={isCancellingIngestion}
+                      onClick={() => void handleCancelIngestion()}
+                      className="inline-flex items-center gap-2 px-3 py-2 text-xs font-bold bg-white text-[#0A0A0A] border-2 border-[#0A0A0A] rounded-lg disabled:opacity-50"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{isCancellingIngestion ? 'Cancelling…' : 'Cancel download'}</span>
+                    </button>
+                  )}
+                </div>
+                {ingestionJob.progress_percentage !== null &&
+                  ingestionJob.progress_percentage !== undefined && (
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px] font-mono font-bold">
+                        <span>Download progress</span>
+                        <span>{ingestionJob.progress_percentage}%</span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-valuenow={ingestionJob.progress_percentage}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        className="h-2.5 bg-white border border-[#0A0A0A] rounded overflow-hidden"
+                      >
+                        <div
+                          className="h-full bg-[#FF2E63]"
+                          style={{ width: `${ingestionJob.progress_percentage}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+              </div>
+            )}
+
             {/* YouTube Downloading Banner */}
             {isUploading && inputMode === 'youtube' && (
               <div
@@ -594,7 +812,7 @@ export const ClipporaStudioSection = () => {
                 className="p-4 rounded-xl border-2 border-[#0A0A0A] bg-[#F5F5F5] flex items-center gap-2.5 text-xs font-mono font-bold text-[#0A0A0A]"
               >
                 <Loader2 className="w-4 h-4 animate-spin text-[#FF2E63]" aria-hidden="true" />
-                <span>Downloading YouTube video &amp; starting AI clipping pipeline...</span>
+                <span>Preparing the YouTube ingestion job...</span>
               </div>
             )}
 

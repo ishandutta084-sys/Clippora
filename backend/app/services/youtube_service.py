@@ -1,7 +1,8 @@
 import re
 import urllib.parse
 from pathlib import Path
-from typing import Dict, Any, Tuple
+from threading import Event
+from typing import Callable, Dict, Any, Optional, Tuple
 import yt_dlp
 
 ALLOWED_HOSTNAMES = {
@@ -12,6 +13,10 @@ ALLOWED_HOSTNAMES = {
 }
 
 YOUTUBE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{11}$")
+
+
+class DownloadCancelledError(Exception):
+    """Raised when a caller requests cancellation during a YouTube download."""
 
 
 def validate_youtube_url(url_str: str) -> Tuple[str, str]:
@@ -92,6 +97,8 @@ def download_youtube_video(
     max_size_bytes: int = 2048 * 1024 * 1024,
     timeout: float = 120.0,
     retries: int = 2,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    cancel_event: Optional[Event] = None,
 ) -> Dict[str, Any]:
     """
     Extract metadata and download a YouTube video as an MP4 container.
@@ -109,13 +116,21 @@ def download_youtube_video(
     }
 
     # 1. Pre-download metadata extraction
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("YouTube download was cancelled.")
     try:
         with yt_dlp.YoutubeDL(ydl_opts_meta) as ydl:
             info = ydl.extract_info(canonical_url, download=False)
     except yt_dlp.utils.DownloadError as e:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("YouTube download was cancelled.") from e
         raise ValueError(f"YouTube video is unavailable or restricted: {str(e)}")
     except Exception as e:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("YouTube download was cancelled.") from e
         raise ValueError(f"Failed to fetch YouTube metadata: {str(e)}")
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("YouTube download was cancelled.")
 
     if not info:
         raise ValueError("Could not retrieve video information from YouTube.")
@@ -142,6 +157,21 @@ def download_youtube_video(
     clean_title = sanitize_title(raw_title)
 
     # 2. Download execution
+    def report_progress(progress: Dict[str, Any]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("YouTube download was cancelled.")
+        if progress.get("status") != "downloading" or progress_callback is None:
+            return
+        total_bytes = progress.get("total_bytes")
+        downloaded_bytes = progress.get("downloaded_bytes")
+        if (
+            isinstance(total_bytes, (int, float))
+            and total_bytes > 0
+            and isinstance(downloaded_bytes, (int, float))
+            and downloaded_bytes >= 0
+        ):
+            progress_callback(int(downloaded_bytes), int(total_bytes))
+
     ydl_opts_download = {
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "outtmpl": outtmpl_pattern,
@@ -151,15 +181,22 @@ def download_youtube_video(
         "socket_timeout": timeout,
         "quiet": True,
         "no_warnings": True,
+        "progress_hooks": [report_progress],
     }
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("YouTube download was cancelled.")
         with yt_dlp.YoutubeDL(ydl_opts_download) as ydl:
             ydl.download([canonical_url])
     except Exception as e:
         # Clean up any partial files with this stem
         for partial in output_path.parent.glob(f"{output_path.stem}*"):
             partial.unlink(missing_ok=True)
+        if isinstance(e, DownloadCancelledError):
+            raise
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("YouTube download was cancelled.") from e
         raise RuntimeError(f"YouTube video download failed: {str(e)}")
 
     # Locate the final MP4 output file

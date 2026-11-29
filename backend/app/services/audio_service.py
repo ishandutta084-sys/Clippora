@@ -146,6 +146,8 @@ def extract_audio_from_video(
     output_path: Optional[Path] = None,
     timeout: Optional[float] = None,
     overwrite: bool = False,
+    start_time: Optional[float] = None,
+    duration_seconds: Optional[float] = None,
 ) -> Tuple[bool, Optional[Path], Optional[str]]:
     """
     Extract 16 kHz, mono, signed 16-bit PCM WAV audio from a video using FFmpeg.
@@ -220,14 +222,20 @@ def extract_audio_from_video(
         "-nostdin",
         "-y",
         "-v", "error",
-        "-i", str(resolved_video),
+    ]
+    if start_time is not None and start_time > 0.0:
+        cmd.extend(["-ss", f"{float(start_time):.4f}"])
+    cmd.extend(["-i", str(resolved_video)])
+    if duration_seconds is not None and duration_seconds > 0.0:
+        cmd.extend(["-t", f"{float(duration_seconds):.4f}"])
+    cmd.extend([
         "-vn",
         "-acodec", "pcm_s16le",
         "-ac", "1",
         "-ar", "16000",
         "-f", "wav",
         str(temp_target),
-    ]
+    ])
 
     try:
         proc = subprocess.run(

@@ -46,9 +46,8 @@ from app.services.rendering_service import execute_ffmpeg_command
 from app.services.subtitle_burning_service import (
     SubtitleStyleConfig,
     SubtitleStylePreset,
-    build_force_style_string,
+    build_subtitle_burn_vf,
     burn_subtitles_into_clip,
-    escape_ffmpeg_filter_path,
     resolve_subtitle_style,
 )
 from app.services.subtitle_service import SubtitleFormat, generate_subtitles_for_clip
@@ -449,6 +448,7 @@ class RenderingWorker:
         job_id: str,
         *,
         finalize_job: bool = True,
+        priority: bool = False,
     ) -> None:
         """Render non-completed items in `job_id` using bounded parallel FFmpeg workers."""
         job = get_render_job(job_id)
@@ -467,15 +467,19 @@ class RenderingWorker:
         )
 
         items = list_render_job_items(job_id)
-        pending_items = [it for it in items if it["status"] != "completed"]
+        pending_items = [it for it in items if it["status"] == "queued"]
         completed_count = sum(1 for it in items if it["status"] == "completed")
-        failed_count = 0
+        failed_count = sum(1 for it in items if it["status"] == "failed")
         errors: List[str] = []
         batch_t0 = time.perf_counter()
         total_clips = int(job["total_clips"])
         priority_target = min(3, total_clips)
 
         clip_conc, ffmpeg_threads = resolve_clip_concurrency_and_threads()
+        if priority and pending_items:
+            logical_cpus = max(1, os.cpu_count() or 4)
+            clip_conc = min(3, max(clip_conc, min(len(pending_items), logical_cpus)))
+            ffmpeg_threads = max(1, min(4, logical_cpus // clip_conc))
         state_lock = threading.Lock()
         first_logged = completed_count >= 1
         priority_logged = completed_count >= priority_target
@@ -579,9 +583,9 @@ class RenderingWorker:
             ffmpeg_threads,
         )
 
-    def render_pending_items_incremental(self, job_id: str) -> None:
+    def render_pending_items_incremental(self, job_id: str, *, priority: bool = False) -> None:
         """Render currently queued items for an active incremental job without finalizing it."""
-        self._render_items_bounded(job_id, finalize_job=False)
+        self._render_items_bounded(job_id, finalize_job=False, priority=priority)
 
     def _execute_batch_job(self, job_id: str) -> None:
         """Execute all non-completed items in the batch using bounded parallel rendering."""
@@ -654,9 +658,8 @@ class RenderingWorker:
             preset=cfg.get("subtitle_preset", "classic"),
             custom_style=custom_style_obj,
         )
-        escaped_sub = escape_ffmpeg_filter_path(sub_path)
-        force_style = build_force_style_string(style_cfg)
-        vf_chain = f"{vert_filter},subtitles='{escaped_sub}':charenc=UTF-8:original_size={w}x{h}:force_style='{force_style}'"
+        subtitle_filter = build_subtitle_burn_vf(sub_path, style_cfg, w, h)
+        vf_chain = f"{vert_filter},{subtitle_filter}"
 
         has_audio = bool(video.get("audio_codec"))
         ffmpeg_args: List[str] = [

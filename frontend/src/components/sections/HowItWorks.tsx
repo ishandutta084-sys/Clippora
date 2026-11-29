@@ -13,7 +13,7 @@ import { Container } from '../ui/Container'
 
 export const HowItWorks = () => {
   return (
-    <section id="how-it-works" className="relative py-20 md:py-28 bg-[#F5F5F5] border-t-2 border-[#0A0A0A] overflow-hidden">
+    <section id="how-it-works" className="scroll-mt-28 relative py-20 md:py-28 bg-[#F5F5F5] border-t-2 border-[#0A0A0A] overflow-hidden">
       <Container size="default">
         {/* Section Header */}
         <div className="flex flex-col items-center text-center max-w-3xl mx-auto mb-16 md:mb-24">

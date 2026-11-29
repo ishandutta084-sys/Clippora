@@ -80,7 +80,7 @@ export const UploadPage = ({ onViewLibrary }: UploadPageProps = {}) => {
           <Mp4UploadCard onSuccess={(res) => void handleIngestionSuccess(res.video_id)} />
         </div>
         <div className="xl:col-span-5">
-          <YouTubeIngestCard onSuccess={(res) => void handleIngestionSuccess(res.video_id)} />
+          <YouTubeIngestCard onSuccess={(videoId) => void handleIngestionSuccess(videoId)} />
         </div>
       </div>
     </div>

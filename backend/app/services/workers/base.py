@@ -35,7 +35,7 @@ class WorkerDispatchResult:
     """Normalized response returned when a job is dispatched to a worker."""
 
     job_id: str
-    task_kind: str  # "clipping" | "transcription" | "rendering"
+    task_kind: str  # "clipping" | "transcription" | "rendering" | "youtube_ingestion"
     worker_mode: str
     accepted: bool = True
     status: str = "queued"
@@ -76,6 +76,14 @@ class WorkerDispatcher(ABC):
     @abstractmethod
     def dispatch_rendering_job(self, job_id: str) -> WorkerDispatchResult:
         """Dispatch a batch rendering job."""
+
+    @abstractmethod
+    def dispatch_youtube_ingestion_job(self, job_id: str) -> WorkerDispatchResult:
+        """Dispatch a persistent YouTube ingestion job."""
+
+    @abstractmethod
+    def dispatch_pending_youtube_ingestion_jobs(self) -> None:
+        """Dispatch queued YouTube ingestion jobs after worker startup."""
 
     @abstractmethod
     def cancel_job(self, task_kind: str, job_id: str) -> bool:
@@ -125,6 +133,12 @@ class RemoteWorkerDispatcherStub(WorkerDispatcher):
 
     def dispatch_rendering_job(self, job_id: str) -> WorkerDispatchResult:
         raise self._not_connected("dispatch_rendering_job")
+
+    def dispatch_youtube_ingestion_job(self, job_id: str) -> WorkerDispatchResult:
+        raise self._not_connected("dispatch_youtube_ingestion_job")
+
+    def dispatch_pending_youtube_ingestion_jobs(self) -> None:
+        raise self._not_connected("dispatch_pending_youtube_ingestion_jobs")
 
     def cancel_job(self, task_kind: str, job_id: str) -> bool:
         raise self._not_connected("cancel_job")

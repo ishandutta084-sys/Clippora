@@ -9,7 +9,12 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, s
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app.api.routes.videos import YouTubeIngestRequest, ingest_youtube_video, upload_video
+from app.api.routes.videos import (
+    YouTubeIngestRequest,
+    YouTubeIngestionJobResponse,
+    submit_youtube_ingestion_job,
+    upload_video,
+)
 from app.core.config import settings
 from app.db.database import get_clipping_job, get_render_job_item_by_id
 from app.services.storage import build_thumbnail_key, get_storage_backend
@@ -119,11 +124,11 @@ async def create_clipping_job_endpoint(
 
 @router.post(
     "/api/clipping-jobs/youtube",
-    response_model=ClippingJobResponse,
+    response_model=YouTubeIngestionJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Ingest a YouTube video by URL and start the unified AI clipping pipeline",
+    summary="Queue YouTube ingestion and start clipping when ready",
 )
-async def create_youtube_clipping_job_endpoint(
+def create_youtube_clipping_job_endpoint(
     payload: YouTubeClippingJobRequest,
 ) -> Dict[str, Any]:
     if payload.requested_clip_count not in ALLOWED_CLIP_COUNTS:
@@ -132,26 +137,13 @@ async def create_youtube_clipping_job_endpoint(
             detail=f"requested_clip_count must be one of {sorted(ALLOWED_CLIP_COUNTS)}.",
         )
 
-    ingest_result = await ingest_youtube_video(
-        YouTubeIngestRequest(url=payload.url, confirm_rights=payload.confirm_rights)
-    )
-    video_id = ingest_result["video_id"]
-
-    try:
-        job_row = submit_clipping_job_for_video(
-            video_id=video_id,
+    return submit_youtube_ingestion_job(
+        YouTubeIngestRequest(
+            url=payload.url,
+            confirm_rights=payload.confirm_rights,
             requested_clip_count=payload.requested_clip_count,
         )
-    except ClippingValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    except ClippingNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-    except ClippingQueueFullError as exc:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
-    except ClippingWorkerUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
-
-    return build_clipping_job_status_payload(job_row)
+    )
 
 
 @router.get(

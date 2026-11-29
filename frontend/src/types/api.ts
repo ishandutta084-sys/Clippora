@@ -109,6 +109,21 @@ export interface YouTubeIngestResponse {
   thumbnail_error?: string | null
 }
 
+export interface YouTubeIngestionJobResponse {
+  job_id: string
+  status: 'QUEUED' | 'DOWNLOADING' | 'INGESTED' | 'FAILED' | 'CANCELLED' | string
+  status_message?: string | null
+  downloaded_bytes?: number | null
+  total_bytes?: number | null
+  progress_percentage?: number | null
+  error_message?: string | null
+  video_id?: string | null
+  clipping_job_id?: string | null
+  requested_clip_count?: number | null
+  created_at: string
+  updated_at: string
+}
+
 export interface UploadProgressEvent {
   loaded: number
   total: number

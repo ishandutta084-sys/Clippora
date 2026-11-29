@@ -189,7 +189,8 @@ def test_local_worker_dispatcher_lifecycle_and_errors():
 
 def test_clipping_job_fails_cleanly_when_source_file_missing():
     init_db()
-    vid_id = "missing-file-video-91"
+    import uuid
+    vid_id = f"missing-file-video-91-{uuid.uuid4().hex[:8]}"
     insert_video(
         video_id=vid_id,
         original_filename="missing.mp4",

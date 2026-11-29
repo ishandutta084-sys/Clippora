@@ -238,14 +238,14 @@ class Settings(BaseSettings):
         description="Default font family for burned-in subtitles",
     )
     subtitle_burn_margin_v: int = Field(
-        default=140,
+        default=24,
         ge=20,
         le=500,
         validation_alias="SUBTITLE_BURN_MARGIN_V",
         description="Default bottom safe-area vertical margin for 720x1280 burned subtitles",
     )
     subtitle_burn_margin_h: int = Field(
-        default=48,
+        default=32,
         ge=10,
         le=200,
         validation_alias="SUBTITLE_BURN_MARGIN_H",

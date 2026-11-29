@@ -8,8 +8,8 @@ import type {
   VideoDetailsResponse,
   VideoListResponse,
   VideoUploadResponse,
+  YouTubeIngestionJobResponse,
   YouTubeIngestRequest,
-  YouTubeIngestResponse,
 } from '../types/api'
 
 export interface ListVideosParams {
@@ -58,11 +58,44 @@ export const videoService = {
   ingestYouTube(
     payload: YouTubeIngestRequest,
     options?: ApiRequestOptions
-  ): Promise<YouTubeIngestResponse> {
-    return apiClient.post<YouTubeIngestResponse>('/api/videos/youtube', payload, {
-      timeoutMs: 300_000,
-      ...options,
-    })
+  ): Promise<YouTubeIngestionJobResponse> {
+    return apiClient.post<YouTubeIngestionJobResponse>(
+      '/api/videos/youtube',
+      payload,
+      options
+    )
+  },
+
+  getYouTubeIngestionJob(
+    jobId: string,
+    options?: ApiRequestOptions
+  ): Promise<YouTubeIngestionJobResponse> {
+    return apiClient.get<YouTubeIngestionJobResponse>(
+      `/api/videos/youtube/jobs/${encodeURIComponent(jobId)}`,
+      options
+    )
+  },
+
+  retryYouTubeIngestionJob(
+    jobId: string,
+    options?: ApiRequestOptions
+  ): Promise<YouTubeIngestionJobResponse> {
+    return apiClient.post<YouTubeIngestionJobResponse>(
+      `/api/videos/youtube/jobs/${encodeURIComponent(jobId)}/retry`,
+      undefined,
+      options
+    )
+  },
+
+  cancelYouTubeIngestionJob(
+    jobId: string,
+    options?: ApiRequestOptions
+  ): Promise<YouTubeIngestionJobResponse> {
+    return apiClient.post<YouTubeIngestionJobResponse>(
+      `/api/videos/youtube/jobs/${encodeURIComponent(jobId)}/cancel`,
+      undefined,
+      options
+    )
   },
 
   getVideoDetails(
